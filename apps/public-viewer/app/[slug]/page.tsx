@@ -6,6 +6,9 @@ import type { Meta, Report, Result } from "@/type";
 import { ReportVisibility } from "@/type";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
+import { connection } from "next/server";
+import { publicApiHeaders } from "../apiHeaders";
+import { ensureTenantCookie } from "../tenantGate";
 import { getApiBaseUrl } from "../utils/api";
 import {
   SHELL_SLUG,
@@ -21,8 +24,9 @@ type PageProps = {
   }>;
 };
 
-// ISR 5分おきにレポート更新確認
-export const revalidate = 300;
+// revalidate を付けると静的ページになり、connection() や headers() が
+// DYNAMIC_SERVER_USAGE で描画を止める。テナントのクッキーを読むので毎回描画する。
+export const dynamic = "force-dynamic";
 
 export async function generateStaticParams() {
   if (!isStaticExportBuild()) {
@@ -40,7 +44,7 @@ export async function generateStaticParams() {
   try {
     const response = await fetch(`${getApiBaseUrl()}/reports`, {
       headers: {
-        "x-api-key": process.env.NEXT_PUBLIC_PUBLIC_API_KEY || "",
+        ...(await publicApiHeaders()),
         "Content-Type": "application/json",
       },
     });
@@ -79,7 +83,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
     });
     const resultResponse = await fetch(`${getApiBaseUrl()}/reports/${slug}`, {
       headers: {
-        "x-api-key": process.env.NEXT_PUBLIC_PUBLIC_API_KEY || "",
+        ...(await publicApiHeaders()),
         "Content-Type": "application/json",
       },
       next: { tags: [`report-${slug}`] },
@@ -130,7 +134,14 @@ export default async function Page({ params }: PageProps) {
     return <ReportShell />;
   }
 
+  if (!isStaticExportBuild()) {
+    await connection();
+  }
+
   const slug = (await params).slug;
+  if (!isStaticExportBuild()) {
+    await ensureTenantCookie(`/${slug}/`);
+  }
   const apiUrl = getApiBaseUrl();
 
   let metaResponse: Response;
@@ -142,7 +153,7 @@ export default async function Page({ params }: PageProps) {
     });
     resultResponse = await fetch(`${apiUrl}/reports/${slug}`, {
       headers: {
-        "x-api-key": process.env.NEXT_PUBLIC_PUBLIC_API_KEY || "",
+        ...(await publicApiHeaders()),
         "Content-Type": "application/json",
       },
       next: { tags: [`report-${slug}`] },

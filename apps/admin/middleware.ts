@@ -1,9 +1,27 @@
 import { type NextRequest, NextResponse } from "next/server";
 
+function tenantGate(req: NextRequest) {
+  if (!req.headers.get("x-amzn-oidc-identity")) return null;
+  const path = req.nextUrl.pathname;
+  if (path === "/not-admin" || path === "/session" || path.startsWith("/session/")) return null;
+  if (!req.cookies.get("dd_tenant")) {
+    const host = req.headers.get("x-forwarded-host") || req.headers.get("host") || "";
+    const returnTo = encodeURIComponent(`https://${host}${path}${req.nextUrl.search}`);
+    return NextResponse.redirect(`https://${host}/session?return=${returnTo}`);
+  }
+  if (req.cookies.get("dd_role")?.value !== "tenant-admin") {
+    return NextResponse.rewrite(new URL("/not-admin", req.url));
+  }
+  return null;
+}
+
 export function middleware(req: NextRequest) {
   if (req.nextUrl.pathname === "/api/healthcheck") {
     return NextResponse.next();
   }
+
+  const gated = tenantGate(req);
+  if (gated) return gated;
 
   if (
     process.env.BASIC_AUTH_USERNAME === undefined ||
