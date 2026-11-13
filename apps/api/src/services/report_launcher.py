@@ -1,3 +1,4 @@
+import contextvars
 import json
 import os
 import subprocess
@@ -10,14 +11,15 @@ import polars as pl
 
 from src.config import settings
 from src.schemas.admin_report import ReportInput
-from src.schemas.report import ReportStatus
 from src.services.analysis_config import prune_config_for_mode
+from src.services.llm_provider import apply_server_llm_settings
 from src.services.report_status import (
     add_new_report_to_status,
-    load_status_as_reports,
+    processing_report_scopes,
     set_status,
     update_token_usage,
 )
+from src.tenant import reset_tenant, set_tenant
 from src.services.report_sync import ReportSyncService
 from src.utils.logger import setup_logger
 
@@ -37,11 +39,11 @@ def _build_config(report_input: ReportInput) -> dict[str, Any]:
         "question": report_input.question,
         "intro": report_input.intro,
         "model": report_input.model,
-        "provider": report_input.provider,
+        "provider": settings.DEFAULT_LLM_PROVIDER or report_input.provider,
         "analysis_mode": report_input.analysis_mode,
         "is_pubcom": report_input.is_pubcom,
-        "is_embedded_at_local": report_input.is_embedded_at_local,
-        "local_llm_address": report_input.local_llm_address,
+        "is_embedded_at_local": False if settings.EMBEDDING_MODEL else report_input.is_embedded_at_local,
+        "local_llm_address": report_input.local_llm_address or settings.LOCAL_LLM_ADDRESS,
         "extraction": {
             "prompt": report_input.prompt.extraction,
             "workers": report_input.workers,
@@ -50,7 +52,11 @@ def _build_config(report_input: ReportInput) -> dict[str, Any]:
         "hierarchical_overview": {"prompt": report_input.prompt.overview},
         # 埋め込みモデルはチャットモデルとは独立に選択できる。未指定なら embedding セクション
         # 自体を省略し、analysis-core の normalize_config 既定 (text-embedding-3-small) に委ねる。
-        **({"embedding": {"model": report_input.embedding_model}} if report_input.embedding_model else {}),
+        **(
+            {"embedding": {"model": report_input.embedding_model or settings.EMBEDDING_MODEL}}
+            if report_input.embedding_model or settings.EMBEDDING_MODEL
+            else {}
+        ),
         "hierarchical_aggregation": {
             "sampling_num": report_input.workers,
         },
@@ -81,6 +87,8 @@ def _build_config(report_input: ReportInput) -> dict[str, Any]:
             "sampling_num": 30,
             "workers": report_input.workers,
         }
+
+    config = apply_server_llm_settings(config)
 
     # 分岐で既に正しい section だけを組んでいるが、analysis_mode 非該当セクションが
     # 混入しないことを共通ヘルパで保証する（書き戻し経路と同じ不変条件）。
@@ -290,14 +298,16 @@ def recover_interrupted_reports() -> None:
     レポートは error になる。その後ジョブが完了しても監視するものがないため error のまま残る。
     """
     try:
-        interrupted = [r.slug for r in load_status_as_reports() if r.status == ReportStatus.PROCESSING]
+        # 各レコード自身の tenant_id だけを使う。空のコンテキストから slug で他テナントを探さない。
+        interrupted = processing_report_scopes()
     except Exception as e:
         logger.error(f"Failed to load report status for recovery: {e}")
         return
     if not interrupted:
         return
 
-    for slug in interrupted:
+    for slug, tenant_id in interrupted:
+        token = set_tenant(tenant_id) if tenant_id else None
         try:
             if _is_workflow_completed(slug):
                 logger.info(f"Recovering interrupted report {slug}: workflow already completed")
@@ -308,6 +318,9 @@ def recover_interrupted_reports() -> None:
                 set_status(slug, "error")
         except Exception as e:
             logger.error(f"Failed to recover interrupted report {slug}: {e}")
+        finally:
+            if token is not None:
+                reset_tenant(token)
 
     ReportSyncService().sync_status_file_to_storage()
 
@@ -362,6 +375,15 @@ def _monitor_process(process: subprocess.Popen, slug: str, log_file: Any | None 
         else:
             _ensure_error_status_payload(slug)
             set_status(slug, "error")
+            # 失敗の原因はタスクの中のログにしか無く、タスクを入れ替えると消える。
+            # 意見の本文を含みうるので CloudWatch には出さず、テナントのプレフィックスに上げる。
+            report_sync_service = ReportSyncService()
+            for file_name in (ANALYSIS_LOG_FILENAME, "hierarchical_status.json"):
+                try:
+                    report_sync_service.sync_report_file_to_storage(slug, file_name)
+                except Exception as e:
+                    logger.error(f"Failed to upload {file_name} of failed report {slug}: {e}")
+            logger.error(f"Analysis failed for {slug}; see outputs/{slug}/{ANALYSIS_LOG_FILENAME} in storage")
     finally:
         if log_file is not None:
             log_file.close()
@@ -376,8 +398,20 @@ def _launch_analysis_process(cmd: list[str], slug: str, env: dict[str, str]) -> 
     except Exception:
         log_file.close()
         raise
-    threading.Thread(target=_monitor_process, args=(process, slug, log_file), daemon=True).start()
+    _start_monitor_thread(process, slug, log_file)
     return process
+
+
+def _start_monitor_thread(process: subprocess.Popen, slug: str, log_file: Any | None) -> threading.Thread:
+    """分析完了の監視を、起動時点のテナントコンテキストのまま始める。
+
+    標準の Thread は contextvars を引き継がない。コピー元が空なら空のまま始まり、
+    他テナントの記録は参照しない。
+    """
+    ctx = contextvars.copy_context()
+    thread = threading.Thread(target=ctx.run, args=(_monitor_process, process, slug, log_file), daemon=True)
+    thread.start()
+    return thread
 
 
 def _set_report_status_if_present(slug: str, status: str) -> None:
