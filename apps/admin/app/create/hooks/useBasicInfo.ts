@@ -46,6 +46,18 @@ export function useBasicInfo() {
   };
 
   /**
+   * 外部（プラットフォーム）から受け取った値を入れる
+   */
+  const fill = (values: { input: string; question: string; intro: string }) => {
+    setInput(values.input);
+    const reportIdValidation = validateReportId(values.input);
+    setIsReportIdValid(reportIdValidation.isValid);
+    setReportIdErrorMessage(reportIdValidation.errorMessage || "");
+    setQuestion(values.question);
+    setIntro(values.intro);
+  };
+
+  /**
    * 基本情報をリセット
    */
   const resetBasicInfo = () => {
@@ -67,5 +79,6 @@ export function useBasicInfo() {
     handleIntroChange,
     resetBasicInfo,
     fillEmptyFromCsv,
+    fill,
   };
 }

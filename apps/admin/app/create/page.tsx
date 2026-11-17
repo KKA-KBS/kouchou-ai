@@ -19,6 +19,7 @@ import { useAISettings } from "./hooks/useAISettings";
 import { useBasicInfo } from "./hooks/useBasicInfo";
 import { useClusterSettings } from "./hooks/useClusterSettings";
 import { useInputData } from "./hooks/useInputData";
+import { usePlatformHandoff } from "./hooks/usePlatformHandoff";
 import { usePluginData } from "./hooks/usePluginData";
 import { usePromptSettings } from "./hooks/usePromptSettings";
 import { type CsvData, parseCsv } from "./parseCsv";
@@ -44,6 +45,14 @@ export default function Page() {
   const pluginData = usePluginData(clusterSettings.setRecommended);
   const activePluginId = inputData.inputType.startsWith("plugin:") ? inputData.inputType.replace("plugin:", "") : null;
   const activePluginState = activePluginId ? pluginData.getPluginState(activePluginId) : undefined;
+  // プラットフォームから開かれたときだけ、CSV などを受け取って入れる
+  const handoff = usePlatformHandoff({
+    fill: basicInfo.fill,
+    setCsv: inputData.setCsv,
+    setCsvColumns: inputData.setCsvColumns,
+    setSelectedCommentColumn: inputData.setSelectedCommentColumn,
+    setSelectedAttributeColumns: inputData.setSelectedAttributeColumns,
+  });
 
   /**
    * タブ切り替え時の処理
@@ -289,6 +298,22 @@ export default function Page() {
           新しいレポートを作成する
         </Heading>
         <VStack gap={5}>
+          {handoff.state !== "none" && (
+            <Box aria-live="polite" w={"full"} p={4} borderWidth={1} borderRadius={"md"}>
+              {handoff.state === "waiting" && <Text>プラットフォームからデータを受け取っています。</Text>}
+              {handoff.state === "received" && (
+                <Text>{`プラットフォームから ${handoff.count} 件の意見を受け取りました。内容を確認して、レポートを作成してください。`}</Text>
+              )}
+              {handoff.state === "failed" && (
+                <Text>
+                  {
+                    "プラットフォームからデータを受け取れませんでした。プラットフォームの画面で CSV をダウンロードして、ここで選んでください。"
+                  }
+                </Text>
+              )}
+            </Box>
+          )}
+
           {/* 基本情報セクション */}
           <BasicInfoSection
             input={basicInfo.input}
