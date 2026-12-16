@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 type SessionMe = {
   tenantId: string | null;
   displayName: string | null;
+  role: string | null;
   count: number;
 };
 
@@ -24,7 +25,8 @@ export function SessionBar() {
     load();
   }, []);
 
-  if (!session?.tenantId) return null;
+  // 一般ユーザーにはログインを意識させないため、管理者にだけ出す。
+  if (!session?.tenantId || session.role !== "tenant-admin") return null;
   const returnTo = encodeURIComponent(window.location.href);
 
   return (
