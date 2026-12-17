@@ -9,6 +9,14 @@ type SessionMe = {
   count: number;
 };
 
+// プラットフォームは同じ親ドメインの platform.{domain} にある（view.{domain} → platform.{domain}）。
+// ローカル起動のようにサブドメインが無いときは戻り先が分からないので出さない。
+function platformHome(tenantId: string): string | null {
+  const parts = window.location.hostname.split(".");
+  if (parts.length < 3) return null;
+  return `${window.location.protocol}//platform.${parts.slice(1).join(".")}/${encodeURIComponent(tenantId)}`;
+}
+
 export function SessionBar() {
   const [session, setSession] = useState<SessionMe | null>(null);
 
@@ -25,8 +33,11 @@ export function SessionBar() {
     load();
   }, []);
 
-  // 一般ユーザーにはログインを意識させないため、管理者にだけ出す。
-  if (!session?.tenantId || session.role !== "tenant-admin") return null;
+  if (!session?.tenantId) return null;
+  const home = platformHome(session.tenantId);
+  // 一般ユーザーにはログインを意識させないため、テナントとログアウトは管理者にだけ出す。
+  const admin = session.role === "tenant-admin";
+  if (!home && !admin) return null;
   const returnTo = encodeURIComponent(window.location.href);
 
   return (
@@ -34,17 +45,21 @@ export function SessionBar() {
       aria-label="テナント"
       style={{
         display: "flex",
-        justifyContent: "flex-end",
+        justifyContent: "space-between",
+        alignItems: "center",
         gap: "16px",
         padding: "12px 24px",
         fontSize: "14px",
       }}
     >
-      <span>{session.displayName}</span>
-      {session.count > 1 ? (
-        <a href={`/session?switch=1&return=${returnTo}`}>切り替える</a>
+      {home ? <a href={home}>← みんなの声に戻る</a> : <span />}
+      {admin ? (
+        <span style={{ display: "flex", gap: "16px" }}>
+          <span>{session.displayName}</span>
+          {session.count > 1 ? <a href={`/session?switch=1&return=${returnTo}`}>切り替える</a> : null}
+          <a href="/logout">ログアウト</a>
+        </span>
       ) : null}
-      <a href="/logout">ログアウト</a>
     </nav>
   );
 }
