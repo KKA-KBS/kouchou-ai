@@ -1,5 +1,6 @@
-"""Cluster the arguments using UMAP + HDBSCAN and GPT-4."""
+"""Cluster arguments with UMAP, KMeans, and hierarchical merging."""
 
+import json
 import os
 import pickle
 from importlib import import_module
@@ -7,10 +8,25 @@ from importlib import import_module
 import numpy as np
 import polars as pl
 
+from analysis_core.config import validate_clustering_seed
+from analysis_core.steps._embeddings_io import load_embeddings_pickle, stack_embedding_rows
+
 # 保存する UMAP model payload のフォーマット版数。
 # 将来 model 保存形式を変える時に後方互換を判断するための marker。
 UMAP_MODEL_FORMAT_VERSION = 1
 UMAP_MODEL_FILENAME = "umap_model.pkl"
+# 散布図の座標は 2 次元
+UMAP_N_COMPONENTS = 2
+# UMAP の fit（spectral 初期化）は k = n_components + 1 < 件数 を要する。
+# これを下回ると「Cannot use scipy.linalg.eigh ... k >= N」などライブラリ内部の文言で落ちる
+MIN_ARGUMENTS_FOR_UMAP_FIT = UMAP_N_COMPONENTS + 2
+
+
+def too_few_arguments_message(argument_count: int) -> str:
+    return (
+        f"抽出された意見が {argument_count} 件のため、意見を分類できません。"
+        f"{MIN_ARGUMENTS_FOR_UMAP_FIT} 件以上必要です。入力のコメントを増やしてください。"
+    )
 
 
 def _load_clustering_dependencies():
@@ -173,7 +189,10 @@ def _resolve_reuse_model_path(reuse_value, output_base_dir: str, dataset: str) -
     if os.path.isabs(reuse_value):
         if os.path.isfile(reuse_value):
             return reuse_value
-        raise FileNotFoundError(f"reuse_umap_model に指定された UMAP model が見つかりません: {reuse_value}")
+        raise FileNotFoundError(
+            f"reuse_umap_model に指定された UMAP model が見つかりません: {reuse_value}"
+            + _model_not_saved_hint(reuse_value)
+        )
 
     candidates = [
         os.path.join(output_base_dir, reuse_value),
@@ -189,7 +208,49 @@ def _resolve_reuse_model_path(reuse_value, output_base_dir: str, dataset: str) -
         f"reuse_umap_model に指定した UMAP model が見つかりません: {reuse_value!r}\n"
         f"  探索したパス:\n  {tried}\n"
         "  別レポートの output ディレクトリ名、または umap_model.pkl への相対/絶対パスを指定してください。"
+        + _model_not_saved_hint(os.path.join(output_base_dir, reuse_value))
     )
+
+
+def _model_not_saved_hint(reuse_path: str) -> str:
+    """投影元が save_umap_model: false で作られていれば、その旨をエラー文に添える。
+
+    管理画面（API）で作ったレポートは umap_model.pkl を保存しない。指定は正しいのに
+    「見つかりません」だけでは原因が分からないので、投影元の hierarchical_status.json に
+    残る clustering の設定から判定する。判定できないときは何も添えない。
+    """
+    report_dirs = [reuse_path]
+    if os.path.basename(reuse_path) == UMAP_MODEL_FILENAME:
+        report_dirs.append(os.path.dirname(reuse_path))
+    for report_dir in report_dirs:
+        if _created_without_saving_umap_model(report_dir):
+            return (
+                f"\n  指定したレポート（{report_dir}）は save_umap_model: false で作られたため、"
+                "umap_model.pkl を保存していません（管理画面で作ったレポートはこの設定になります）。"
+                "\n  投影元にするレポートは CLI で作ってください。"
+                "このレポートを作り直すと UMAP を学習し直すので、元の散布図とは別の平面になります。"
+            )
+    return ""
+
+
+def _created_without_saving_umap_model(report_dir: str) -> bool:
+    status_path = os.path.join(report_dir, "hierarchical_status.json")
+    if not os.path.isfile(status_path):
+        return False
+    try:
+        from analysis_core.core.orchestration import collect_previous_jobs
+
+        with open(status_path, encoding="utf-8") as f:
+            status = json.load(f)
+        jobs = collect_previous_jobs(status) if isinstance(status, dict) else []
+    except Exception:
+        # エラー文に添えるだけなので、壊れた status では判定しない
+        return False
+    for job in jobs:
+        if isinstance(job, dict) and job.get("step") == "hierarchical_clustering":
+            params = job.get("params")
+            return isinstance(params, dict) and params.get("save_umap_model") is False
+    return False
 
 
 def compute_umap_embeddings(
@@ -198,13 +259,15 @@ def compute_umap_embeddings(
     n_components: int = 2,
     reuse_model_path: str | None = None,
     umap_factory=None,
+    *,
+    random_seed: int | None = None,
 ):
     """UMAP 2D 埋め込みを計算し、使用した model と入力次元を返す。
 
     reuse_model_path が指定され、かつファイルが存在する場合は、別レポートで fit 済みの
     UMAP model を読み込み、新しい embeddings に ``.transform`` を適用する
     (別データ/時系列データを同一平面へ投影する #515 のコア)。
-    それ以外は従来通り ``fit_transform`` を行う (既定挙動は不変)。
+    新しく ``fit_transform`` する場合に限り、任意の random_seed を使う。
 
     Returns:
         (umap_embeds, model, n_features_in)
@@ -230,29 +293,50 @@ def compute_umap_embeddings(
         return np.asarray(umap_embeds), model, n_features_in
 
     if umap_factory is None:
-        UMAP, _, _ = _load_clustering_dependencies()
+        umap_factory, _, _ = _load_clustering_dependencies()
 
-        def umap_factory(**kwargs):
-            return UMAP(**kwargs)
-
-    model = umap_factory(n_components=n_components, n_neighbors=n_neighbors)
+    # Seeded UMAP fits use a single thread with the current UMAP implementation.
+    fit_options = {"random_state": random_seed, "n_jobs": 1} if random_seed is not None else {}
+    model = umap_factory(n_components=n_components, n_neighbors=n_neighbors, **fit_options)
     umap_embeds = model.fit_transform(embeddings_array)
     return np.asarray(umap_embeds), model, n_features_in
 
 
+def _resolve_save_umap_model(value) -> bool:
+    """config の ``save_umap_model`` を解釈する。未指定（None）なら従来どおり保存する。"""
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return value
+    raise ValueError(f"save_umap_model には true / false を指定してください: {value!r}")
+
+
+def _remove_stale_umap_model(model_path: str, reuse_model_path: str | None) -> None:
+    if not os.path.exists(model_path):
+        return
+    if reuse_model_path is not None and os.path.realpath(model_path) == os.path.realpath(reuse_model_path):
+        return
+    os.remove(model_path)
+
+
 def hierarchical_clustering(config):
+    clustering_config = config["hierarchical_clustering"]
+    random_seed = validate_clustering_seed(clustering_config.get("random_seed"), "hierarchical_clustering")
     UMAP, _, KMeans = _load_clustering_dependencies()
 
     dataset = config["output_dir"]
     output_base_dir = config.get("_output_base_dir", "outputs")
     path = f"{output_base_dir}/{dataset}/hierarchical_clusters.csv"
+    # 型の誤りは埋め込みの読み込みや UMAP の学習より前に止める（学習後に気づくと時間が無駄になる）
+    should_save_umap_model = _resolve_save_umap_model(clustering_config.get("save_umap_model"))
     arguments_df = pl.read_csv(f"{output_base_dir}/{dataset}/args.csv", columns=["arg-id", "argument"])
     arg_ids = arguments_df["arg-id"].to_list()
 
-    with open(f"{output_base_dir}/{dataset}/embeddings.pkl", "rb") as f:
-        embeddings_data = pickle.load(f)
+    embeddings_data = load_embeddings_pickle(f"{output_base_dir}/{dataset}/embeddings.pkl")
 
     # Handle both old (pandas DataFrame) and new (list[dict]) formats
+    # 旧形式の list[float] も読めるよう、float32 の配列を先に確保して 1 行ずつ埋める
+    # （UMAP は入力を float32 に変換して使うので、UMAP の入力は変わらない）。
     if isinstance(embeddings_data, list):
         # list[dict] 形式の場合、arg-id で並べ替えて順序を保証
         if embeddings_data and "arg-id" in embeddings_data[0]:
@@ -260,14 +344,18 @@ def hierarchical_clustering(config):
             missing = [arg_id for arg_id in arg_ids if arg_id not in embed_by_id]
             if missing:
                 raise ValueError(f"embeddings.pkl に存在しない arg-id があります: {missing[:5]} ...")
-            embeddings_array = np.asarray([embed_by_id[arg_id] for arg_id in arg_ids])
+            embeddings_array = stack_embedding_rows([embed_by_id[arg_id] for arg_id in arg_ids])
+            del embed_by_id
         else:
-            embeddings_array = np.asarray([item["embedding"] for item in embeddings_data])
+            embeddings_array = stack_embedding_rows([item["embedding"] for item in embeddings_data])
     else:
         # Old pandas DataFrame format for backward compatibility
         # pandas DataFrame は直接イテレートするとカラム名が返されるため、
         # ["embedding"] カラムから値を取得する
-        embeddings_array = np.asarray(embeddings_data["embedding"].values.tolist())
+        embeddings_array = stack_embedding_rows(embeddings_data["embedding"].values.tolist())
+    # 読み込んだ list / dict（旧形式では Python float の list）を UMAP の前に解放する。
+    # 残すと UMAP の間も配列版と二重にメモリに載り、数万件で OOM の原因になる。
+    del embeddings_data
 
     # 件数一致の検証
     if embeddings_array.shape[0] != len(arg_ids):
@@ -275,10 +363,20 @@ def hierarchical_clustering(config):
             f"args.csv と embeddings.pkl の件数が一致しません: args={len(arg_ids)}, embeddings={embeddings_array.shape[0]}"
         )
 
-    cluster_nums = config["hierarchical_clustering"].get("cluster_nums")
+    # #515: 別レポートで fit 済みの UMAP model があれば、それを使い回して
+    # 新しい embeddings を同一平面へ投影 (transform) する。無ければ従来通り fit_transform。
+    reuse_value = clustering_config.get("reuse_umap_model")
+    reuse_model_path = _resolve_reuse_model_path(reuse_value, output_base_dir, dataset)
+
+    # fit は少数件だと UMAP 内部のエラーで落ちるので、先に分かる文言で止める。
+    # transform（reuse_umap_model）は少数件でも投影できるので対象外。
+    if reuse_model_path is None and len(arg_ids) < MIN_ARGUMENTS_FOR_UMAP_FIT:
+        raise ValueError(too_few_arguments_message(len(arg_ids)))
+
+    cluster_nums = clustering_config.get("cluster_nums")
     if not cluster_nums:
         cluster_nums = calculate_recommended_cluster_nums(len(arg_ids))
-        config["hierarchical_clustering"]["cluster_nums"] = cluster_nums
+        clustering_config["cluster_nums"] = cluster_nums
         print(f"cluster_nums not provided; using recommended cluster counts based on arg count: {cluster_nums}")
     # UMAP の前に検証・正規化しておく (config 自体は書き換えない)
     cluster_nums = normalize_cluster_nums(cluster_nums, len(arg_ids))
@@ -293,34 +391,32 @@ def hierarchical_clustering(config):
     else:
         n_neighbors = default_n_neighbors
 
-    # #515: 別レポートで fit 済みの UMAP model があれば、それを使い回して
-    # 新しい embeddings を同一平面へ投影 (transform) する。無ければ従来通り fit_transform。
-    reuse_value = config["hierarchical_clustering"].get("reuse_umap_model")
-    reuse_model_path = _resolve_reuse_model_path(reuse_value, output_base_dir, dataset)
-
-    def _umap_factory(**kwargs):
-        # TODO 詳細エラーメッセージを加える
-        # 以下のエラーの場合、おそらく元の意見件数が少なすぎることが原因
-        # TypeError: Cannot use scipy.linalg.eigh for sparse A with k >= N. Use scipy.linalg.eigh(A.toarray()) or reduce k.
-        return UMAP(**kwargs)
-
     umap_embeds, umap_model, n_features_in = compute_umap_embeddings(
         embeddings_array,
         n_neighbors=n_neighbors,
-        n_components=2,
+        n_components=UMAP_N_COMPONENTS,
         reuse_model_path=reuse_model_path,
-        umap_factory=_umap_factory,
+        umap_factory=UMAP,
+        random_seed=random_seed,
     )
 
     # fit / reuse のいずれでも、使用した model を自レポートの output dir へ保存し、
     # このレポート自体も別レポートの投影元として再利用できるようにする。
+    # model には入力埋め込みの写しと近傍探索の index が入り、6 万件で 1GB を超える。
+    # #515 を使わない Web 経路（API）は save_umap_model: false で保存を止める。
     model_path = f"{output_base_dir}/{dataset}/{UMAP_MODEL_FILENAME}"
-    save_umap_model(model_path, umap_model, n_features_in=n_features_in, n_components=2)
+    if should_save_umap_model:
+        save_umap_model(model_path, umap_model, n_features_in=n_features_in, n_components=UMAP_N_COMPONENTS)
+    else:
+        # 前回の実行で残った model は今回の座標と食い違うので消す（今回の投影元そのものは残す）
+        _remove_stale_umap_model(model_path, reuse_model_path)
+    del umap_model
 
     cluster_results = hierarchical_clustering_embeddings(
         umap_embeds=umap_embeds,
         cluster_nums=cluster_nums,
         kmeans_class=KMeans,
+        random_seed=random_seed,
     )
     result_df = pl.DataFrame(
         {
@@ -394,6 +490,8 @@ def hierarchical_clustering_embeddings(
     umap_embeds,
     cluster_nums,
     kmeans_class=None,
+    *,
+    random_seed: int | None = None,
 ):
     if kmeans_class is None:
         _, _, kmeans_class = _load_clustering_dependencies()
@@ -405,7 +503,8 @@ def hierarchical_clustering_embeddings(
     # 最大分割数でクラスタリングを実施
     print("start initial clustering")
     initial_cluster_num = cluster_nums[-1]
-    kmeans_model = kmeans_class(n_clusters=initial_cluster_num)
+    kmeans_options = {"random_state": random_seed} if random_seed is not None else {}
+    kmeans_model = kmeans_class(n_clusters=initial_cluster_num, **kmeans_options)
     kmeans_model.fit(umap_embeds)
     print("end initial clustering")
 

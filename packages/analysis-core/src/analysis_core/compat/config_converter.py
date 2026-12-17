@@ -6,8 +6,10 @@ to the new workflow-based format while maintaining backwards compatibility.
 """
 
 import inspect
+import os
 from typing import Any
 
+from analysis_core.config import validate_clustering_seed
 from analysis_core.prompts import get_default_prompt
 from analysis_core.workflow import WorkflowDefinition
 from analysis_core.workflows import get_workflow_for_mode
@@ -26,12 +28,16 @@ def _get_step_source_codes() -> dict[str, str]:
         hierarchical_visualization,
         llm_grouping,
         opinion_classification,
+        opinion_novelty,
+        opinion_stance,
     )
 
     step_functions = {
         "extraction": extraction,
         "opinion_classification": opinion_classification,
+        "opinion_stance": opinion_stance,
         "embedding": embedding,
+        "opinion_novelty": opinion_novelty,
         "hierarchical_clustering": hierarchical_clustering,
         "hierarchical_initial_labelling": hierarchical_initial_labelling,
         "hierarchical_merge_labelling": hierarchical_merge_labelling,
@@ -75,12 +81,15 @@ def normalize_config(config: dict[str, Any], include_source_code: bool = True) -
 
     # Top-level defaults
     result.setdefault("model", "gpt-4o-mini")
-    result.setdefault("provider", "openai")
+    # キーがあって値が null の config（古い config・埋め込み config 由来）も openai として扱う
+    if not result.get("provider"):
+        result["provider"] = "openai"
     result.setdefault("analysis_mode", "hierarchical")
     result.setdefault("is_embedded_at_local", False)
     result.setdefault("is_pubcom", False)
     result.setdefault("intro", "")
     result.setdefault("enable_source_link", False)
+    result.setdefault("enable_original_comments", False)
     result.setdefault("without_html", True)
 
     # Extraction defaults
@@ -105,9 +114,29 @@ def normalize_config(config: dict[str, Any], include_source_code: bool = True) -
     if "opinion_classification" in source_codes:
         classification.setdefault("source_code", source_codes["opinion_classification"])
 
+    # Opinion stance defaults (opt-in; costs one LLM call per extracted opinion)
+    stance = result.setdefault("opinion_stance", {})
+    stance.setdefault("enabled", False)
+    stance.setdefault("workers", 1)
+    stance.setdefault("prompt", get_default_prompt("opinion_stance") or "")
+    stance.setdefault("model", result["model"])
+    stance.setdefault("target", None)
+    stance.setdefault("timeout_seconds", None)
+    if "opinion_stance" in source_codes:
+        stance.setdefault("source_code", source_codes["opinion_stance"])
+
+    # Opinion novelty defaults (opt-in; no LLM, computed from embeddings)
+    novelty = result.setdefault("opinion_novelty", {})
+    novelty.setdefault("enabled", False)
+    novelty.setdefault("method", "knn_distance")
+    novelty.setdefault("k", 10)
+    novelty.setdefault("seed", 42)
+    if "opinion_novelty" in source_codes:
+        novelty.setdefault("source_code", source_codes["opinion_novelty"])
+
     # Embedding defaults
     embedding = result.setdefault("embedding", {})
-    embedding.setdefault("model", "text-embedding-3-small")
+    embedding.setdefault("model", os.getenv("EMBEDDING_MODEL", "text-embedding-3-small"))
     if "embedding" in source_codes:
         embedding.setdefault("source_code", source_codes["embedding"])
 
@@ -118,14 +147,18 @@ def normalize_config(config: dict[str, Any], include_source_code: bool = True) -
     # (from_dict -> normalize_config) でも同じ既定を入れ、workflow engine が
     # ${config.hierarchical_clustering.cluster_nums} を解決できるようにする。
     clustering.setdefault("cluster_nums", None)
+    clustering["random_seed"] = validate_clustering_seed(clustering.get("random_seed"), "hierarchical_clustering")
     if "hierarchical_clustering" in source_codes:
         clustering.setdefault("source_code", source_codes["hierarchical_clustering"])
 
     # LLM grouping defaults
     llm_grouping = result.setdefault("llm_grouping", {})
     llm_grouping.setdefault("group_count", None)
-    llm_grouping.setdefault("discovery_sample_size", 80)
+    llm_grouping["random_seed"] = validate_clustering_seed(llm_grouping.get("random_seed"), "llm_grouping")
+    llm_grouping.setdefault("discovery_sample_size", 200)
     llm_grouping.setdefault("assignment_batch_size", 25)
+    llm_grouping.setdefault("use_all_arguments", False)
+    llm_grouping.setdefault("workers", 1)
     if not llm_grouping.get("discovery_prompt"):
         llm_grouping["discovery_prompt"] = get_default_prompt("llm_grouping_discovery") or ""
     if not llm_grouping.get("assignment_prompt"):
@@ -225,7 +258,7 @@ def create_step_context_from_config(
         output_dir=Path(output_base_dir) / dataset,
         input_dir=Path(input_dir),
         dataset=dataset,
-        provider=config.get("provider", "openai"),
+        provider=config.get("provider") or "openai",
         model=config.get("model", "gpt-4o-mini"),
         local_llm_address=config.get("local_llm_address"),
         user_api_key=resolve_user_api_key(config),

@@ -1,5 +1,11 @@
 "use client";
 
+import { forkFeatures } from "@/app/utils/forkFeatures";
+import {
+  SERVER_ACTION_BODY_SIZE_LIMIT_BYTES,
+  SERVER_ACTION_BODY_SIZE_LIMIT_MB,
+  estimateServerActionBodyBytes,
+} from "@/app/utils/requestBodyLimit";
 import { Header } from "@/components/Header";
 import { toaster } from "@/components/ui/toaster";
 import { Box, Button, Field, HStack, Heading, Presence, Tabs, Text, VStack, useDisclosure } from "@chakra-ui/react";
@@ -13,16 +19,20 @@ import { ClusterSettingsSection } from "./components/ClusterSettingsSection";
 import { CreateReportConfirmation, type PreparedReport } from "./components/CreateReportConfirmation";
 import { CsvFileTab } from "./components/CsvFileTab";
 import { PluginTab } from "./components/PluginTab";
+import { PromptSourceLoader } from "./components/PromptSourceLoader";
 import { SpreadsheetTab } from "./components/SpreadsheetTab";
 import { WarningSection } from "./components/WarningSection";
 import { useAISettings } from "./hooks/useAISettings";
 import { useBasicInfo } from "./hooks/useBasicInfo";
 import { useClusterSettings } from "./hooks/useClusterSettings";
 import { useInputData } from "./hooks/useInputData";
+import { usePlatformHandoff } from "./hooks/usePlatformHandoff";
 import { usePluginData } from "./hooks/usePluginData";
 import { usePromptSettings } from "./hooks/usePromptSettings";
 import { type CsvData, parseCsv } from "./parseCsv";
 import type { InputType } from "./types";
+import { DEFAULT_LLM_GROUPING, isValidLLMGrouping, toLLMGroupingOptions } from "./types/llmGrouping";
+import { toAttributeKey } from "./utils/attributeKey";
 import { validateFormValues } from "./utils/validation";
 
 /**
@@ -33,6 +43,8 @@ export default function Page() {
   const { open, onToggle } = useDisclosure();
   const [loading, setLoading] = useState<boolean>(false);
   const [prepared, setPrepared] = useState<PreparedReport | null>(null);
+  // 既存のレポートからプロンプトを読み込んでいる途中（取得中・上書きの確認待ち）か
+  const [promptLoaderBusy, setPromptLoaderBusy] = useState(false);
   const submitting = useRef(false);
 
   // カスタムフックの使用
@@ -40,10 +52,21 @@ export default function Page() {
   const clusterSettings = useClusterSettings();
   const promptSettings = usePromptSettings();
   const aiSettings = useAISettings();
+  const [llmGrouping, setLLMGrouping] = useState(DEFAULT_LLM_GROUPING);
+  const isGroupingValid = aiSettings.analysisMode !== "llm_grouping" || isValidLLMGrouping(llmGrouping);
   const inputData = useInputData(clusterSettings.setRecommended);
   const pluginData = usePluginData(clusterSettings.setRecommended);
   const activePluginId = inputData.inputType.startsWith("plugin:") ? inputData.inputType.replace("plugin:", "") : null;
   const activePluginState = activePluginId ? pluginData.getPluginState(activePluginId) : undefined;
+  // プラットフォームから開かれたときだけ、CSV などを受け取って入れる
+  const handoff = usePlatformHandoff({
+    fill: basicInfo.fill,
+    setCsv: inputData.setCsv,
+    setRecommended: clusterSettings.setRecommended,
+    setCsvColumns: inputData.setCsvColumns,
+    setSelectedCommentColumn: inputData.setSelectedCommentColumn,
+    setSelectedAttributeColumns: inputData.setSelectedAttributeColumns,
+  });
 
   /**
    * タブ切り替え時の処理
@@ -56,6 +79,7 @@ export default function Page() {
    * レポート作成の送信
    */
   const onSubmit = async () => {
+    if (!isGroupingValid || promptLoaderBusy) return;
     setLoading(true);
 
     // プラグインの場合、インポート状態を取得
@@ -65,6 +89,17 @@ export default function Page() {
       const pluginId = inputData.inputType.replace("plugin:", "");
       const pluginState = pluginData.getPluginState(pluginId);
       pluginImported = pluginState?.imported ?? false;
+    }
+
+    // CSV タブに戻った直後の再解析が終わるまでは、列の選択が決まっていないので作成しない
+    if (inputData.inputType === "file" && inputData.csvParsing) {
+      toaster.create({
+        type: "warning",
+        title: "CSVを読み込み中です",
+        description: "読み込みが完了してから作成してください",
+      });
+      setLoading(false);
+      return;
     }
 
     // フォーム入力値のバリデーション
@@ -118,8 +153,8 @@ export default function Page() {
           // 選択された属性カラムの値を直接追加（"attribute" プレフィックス付き）
           for (const attrCol of inputData.selectedAttributeColumns) {
             if (rowData[attrCol] !== undefined && rowData[attrCol] !== null) {
-              // 属性カラムの名前に "attribute" プレフィックスを追加
-              const attributeKey = `attribute_${attrCol}`;
+              // 属性カラムの名前に "attribute_" プレフィックスを追加（既に付いていれば付けない）
+              const attributeKey = toAttributeKey(attrCol);
               comment[attributeKey] = rowData[attrCol] as string;
             }
           }
@@ -141,8 +176,8 @@ export default function Page() {
           // 選択された属性カラムの値を直接追加（"attribute" プレフィックス付き）
           for (const attrCol of inputData.selectedAttributeColumns) {
             if (rowData[attrCol] !== undefined && rowData[attrCol] !== null) {
-              // 属性カラムの名前に "attribute" プレフィックスを追加
-              const attributeKey = `attribute_${attrCol}`;
+              // 属性カラムの名前に "attribute_" プレフィックスを追加（既に付いていれば付けない）
+              const attributeKey = toAttributeKey(attrCol);
               comment[attributeKey] = rowData[attrCol] as string;
             }
           }
@@ -178,8 +213,8 @@ export default function Page() {
           // 選択された属性カラムの値を直接追加（"attribute" プレフィックス付き）
           for (const attrCol of pluginData.pluginSelectedAttributeColumns) {
             if (rowData[attrCol] !== undefined && rowData[attrCol] !== null) {
-              // 属性カラムの名前に "attribute" プレフィックスを追加
-              const attributeKey = `attribute_${attrCol}`;
+              // 属性カラムの名前に "attribute_" プレフィックスを追加（既に付いていれば付けない）
+              const attributeKey = toAttributeKey(attrCol);
               comment[attributeKey] = rowData[attrCol] as string;
             }
           }
@@ -206,30 +241,48 @@ export default function Page() {
     // 調査概要が空の場合は空文字列を使用
     const intro = basicInfo.intro.trim();
 
+    const request: PreparedReport["request"] = {
+      input: basicInfo.input,
+      question,
+      intro,
+      comments,
+      cluster: [clusterSettings.clusterLv1, clusterSettings.clusterLv2],
+      provider: aiSettings.provider,
+      model: aiSettings.model,
+      embedding_model: aiSettings.isEmbeddingModelDisabled() ? undefined : aiSettings.embeddingModel || undefined,
+      workers: aiSettings.workers,
+      prompt: promptData,
+      analysis_mode: aiSettings.analysisMode,
+      llm_grouping: aiSettings.analysisMode === "llm_grouping" ? toLLMGroupingOptions(llmGrouping) : undefined,
+      is_pubcom: aiSettings.isPubcomMode,
+      inputType: inputData.inputType,
+      is_embedded_at_local: aiSettings.isEmbeddedAtLocal,
+      enable_source_link: aiSettings.enableSourceLink,
+      enable_original_comments: aiSettings.enableOriginalComments,
+      local_llm_address: aiSettings.provider === "local" ? aiSettings.localLLMAddress : undefined,
+      userApiKey: aiSettings.userApiKey.trim() || undefined,
+    };
+
+    // 送信データ（comments 全件の JSON）が Server Action の本文上限を超えると、サーバー側で上限エラーや
+    // 解析エラーになり、汎用の失敗トーストしか出ない。送る前に見積もって具体的に案内する
+    const bodyBytes = estimateServerActionBodyBytes(request);
+    if (bodyBytes > SERVER_ACTION_BODY_SIZE_LIMIT_BYTES) {
+      toaster.create({
+        type: "error",
+        title: "送信データが大きすぎます",
+        description: `送信データ（意見 ${comments.length} 件）が約 ${Math.ceil(bodyBytes / 1024 / 1024)} MB あり、上限（約 ${SERVER_ACTION_BODY_SIZE_LIMIT_MB} MB）を超えています。CSV などの入力を分割するか、不要な属性列を外してください`,
+      });
+      setLoading(false);
+      return;
+    }
+
     setPrepared({
-      request: {
-        input: basicInfo.input,
-        question,
-        intro,
-        comments,
-        cluster: [clusterSettings.clusterLv1, clusterSettings.clusterLv2],
-        provider: aiSettings.provider,
-        model: aiSettings.model,
-        embedding_model: aiSettings.isEmbeddingModelDisabled() ? undefined : aiSettings.embeddingModel || undefined,
-        workers: aiSettings.workers,
-        prompt: promptData,
-        analysis_mode: aiSettings.analysisMode,
-        is_pubcom: aiSettings.isPubcomMode,
-        inputType: inputData.inputType,
-        is_embedded_at_local: aiSettings.isEmbeddedAtLocal,
-        enable_source_link: aiSettings.enableSourceLink,
-        local_llm_address: aiSettings.provider === "local" ? aiSettings.localLLMAddress : undefined,
-        userApiKey: aiSettings.userApiKey.trim() || undefined,
-      },
+      request,
       commentColumn: isPluginInput ? pluginData.pluginSelectedCommentColumn : inputData.selectedCommentColumn,
       attributeColumns: [
         ...(isPluginInput ? pluginData.pluginSelectedAttributeColumns : inputData.selectedAttributeColumns),
       ],
+      pricing: aiSettings.selectedPrices,
     });
     setLoading(false);
   };
@@ -289,6 +342,22 @@ export default function Page() {
           新しいレポートを作成する
         </Heading>
         <VStack gap={5}>
+          {handoff.state !== "none" && (
+            <Box aria-live="polite" w={"full"} p={4} borderWidth={1} borderRadius={"md"}>
+              {handoff.state === "waiting" && <Text>プラットフォームからデータを受け取っています。</Text>}
+              {handoff.state === "received" && (
+                <Text>{`プラットフォームから ${handoff.count} 件の意見を受け取りました。内容を確認して、レポートを作成してください。`}</Text>
+              )}
+              {handoff.state === "failed" && (
+                <Text>
+                  {
+                    "プラットフォームからデータを受け取れませんでした。プラットフォームの画面で CSV をダウンロードして、ここで選んでください。"
+                  }
+                </Text>
+              )}
+            </Box>
+          )}
+
           {/* 基本情報セクション */}
           <BasicInfoSection
             input={basicInfo.input}
@@ -331,6 +400,7 @@ export default function Page() {
                     basicInfo.fillEmptyFromCsv(file);
                     inputData.setCsv(file);
                   }}
+                  isActive={() => inputData.getInputType() === "file"}
                   csvColumns={inputData.csvColumns}
                   setCsvColumns={inputData.setCsvColumns}
                   selectedCommentColumn={inputData.selectedCommentColumn}
@@ -412,7 +482,10 @@ export default function Page() {
               workers={aiSettings.workers}
               isPubcomMode={aiSettings.isPubcomMode}
               enableSourceLink={aiSettings.enableSourceLink}
+              enableOriginalComments={aiSettings.enableOriginalComments}
               analysisMode={aiSettings.analysisMode}
+              llmGrouping={llmGrouping}
+              onLLMGroupingChange={setLLMGrouping}
               isEmbeddedAtLocal={aiSettings.isEmbeddedAtLocal}
               localLLMAddress={aiSettings.localLLMAddress}
               userApiKey={aiSettings.userApiKey}
@@ -431,6 +504,7 @@ export default function Page() {
               onDecreaseWorkers={aiSettings.decreaseWorkers}
               onPubcomModeChange={aiSettings.handlePubcomModeChange}
               onEnableSourceLinkChange={aiSettings.handleEnableSourceLinkChange}
+              onEnableOriginalCommentsChange={aiSettings.handleEnableOriginalCommentsChange}
               onUserApiKeyChange={aiSettings.handleUserApiKeyChange}
               onEmbeddedAtLocalChange={(checked) => {
                 if (checked === "indeterminate") return;
@@ -446,6 +520,11 @@ export default function Page() {
               requiresConnectionSettings={aiSettings.requiresConnectionSettings}
               isEmbeddedAtLocalDisabled={aiSettings.isEmbeddedAtLocalDisabled}
               promptSettings={promptSettings}
+              promptLoader={
+                forkFeatures.promptSourceLoader ? (
+                  <PromptSourceLoader promptSettings={promptSettings} onBusyChange={setPromptLoaderBusy} />
+                ) : undefined
+              }
             />
           </Presence>
 
@@ -458,10 +537,22 @@ export default function Page() {
               <Button variant="outline" size={"2xl"} w={"140px"} asChild>
                 <Link href="/">キャンセル</Link>
               </Button>
-              <Button className={"gradientBg shadow"} size={"2xl"} w={"300px"} onClick={onSubmit} loading={loading}>
+              <Button
+                className={"gradientBg shadow"}
+                size={"2xl"}
+                w={"300px"}
+                onClick={onSubmit}
+                loading={loading}
+                disabled={!isGroupingValid || promptLoaderBusy}
+              >
                 作成前の確認へ
               </Button>
             </HStack>
+            {promptLoaderBusy && (
+              <Text textStyle="body/sm" color="font.secondary">
+                プロンプトの読み込み（上書きの確認を含む）が終わると、作成前の確認へ進めます。
+              </Text>
+            )}
             <Text textStyle="body/sm" color="font.secondary">
               有料のAIプロバイダーの場合は作成する度にAPI利用料がかかります。
             </Text>

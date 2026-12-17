@@ -42,6 +42,28 @@ it("成功時は success:true を返す", async () => {
   await expect(createReport(baseParams)).resolves.toEqual({ success: true });
 });
 
+it("ユーザー API キーは x-user-api-key ヘッダーで送り、リダイレクト先へは転送しない", async () => {
+  mockFetch.mockResolvedValue({ ok: true, status: 202 } as unknown as Response);
+
+  await createReport({ ...baseParams, userApiKey: "user-key" });
+
+  const [url, options] = mockFetch.mock.calls[0];
+  expect(url).toBe("http://localhost:8000/admin/reports");
+  expect(options.headers["x-user-api-key"]).toBe("user-key");
+  expect(options.redirect).toBe("error");
+  expect(options.body).not.toContain("user-key");
+});
+
+it("元コメント公開は既定 OFF で送り、ON にした時だけ true を送る", async () => {
+  mockFetch.mockResolvedValue({ ok: true, status: 202 } as unknown as Response);
+
+  await createReport(baseParams);
+  expect(JSON.parse(mockFetch.mock.calls[0][1].body).enable_original_comments).toBe(false);
+
+  await createReport({ ...baseParams, enable_original_comments: true });
+  expect(JSON.parse(mockFetch.mock.calls[1][1].body).enable_original_comments).toBe(true);
+});
+
 it("既存IDで 409 が返ったら重複を伝えるメッセージを返す", async () => {
   mockFetch.mockResolvedValue(errorResponse(409, "Conflict", { detail: "Report already exists" }));
 
@@ -87,4 +109,13 @@ it("本文が JSON でなければ statusText にフォールバックする", a
   const result = await createReport(baseParams);
 
   expect(result).toEqual({ success: false, error: "Bad Gateway" });
+});
+
+it.each([
+  { discovery_sample_size: 200, assignment_batch_size: 40, use_all_arguments: false },
+  { use_all_arguments: true },
+])("LLM直接グルーピングの設定をAPIへ送る (%j)", async (llm_grouping) => {
+  mockFetch.mockResolvedValue({ ok: true, status: 202 } as unknown as Response);
+  await createReport({ ...baseParams, analysis_mode: "llm_grouping", llm_grouping });
+  expect(JSON.parse(mockFetch.mock.calls[0][1].body).llm_grouping).toEqual(llm_grouping);
 });

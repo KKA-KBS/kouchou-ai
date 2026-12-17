@@ -11,17 +11,85 @@ Usage:
     4. The plugin will become available in the admin UI
 """
 
+import json
 import logging
 import re
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import polars as pl
 
 from src.plugins.base import InputPlugin, PluginManifest, PluginSetting, SettingType
 from src.plugins.registry import PluginRegistry
 
 logger = logging.getLogger("uvicorn")
+
+YOUTUBE_API_BASE_URL = "https://www.googleapis.com/youtube/v3"
+YOUTUBE_API_TIMEOUT_SECONDS = 30.0
+
+
+class YouTubeAPIError(Exception):
+    """YouTube Data API がエラーを返した（HTTP status と応答本文を持つ）。"""
+
+    def __init__(self, status: int, content: bytes):
+        self.status = status
+        self.content = content
+        try:
+            self.reason = str(json.loads(content.decode("utf-8"))["error"]["message"])
+        except (ValueError, KeyError, TypeError):
+            self.reason = ""
+        super().__init__(f"YouTube API error (HTTP {status}): {self.reason}")
+
+
+def _new_http_client(api_key: str, **kwargs: Any) -> httpx.Client:
+    # キーは URL の key= ではなくヘッダーで送り、エラー文やログに出る URL にキーを載せない
+    return httpx.Client(
+        base_url=YOUTUBE_API_BASE_URL,
+        headers={"X-Goog-Api-Key": api_key},
+        timeout=YOUTUBE_API_TIMEOUT_SECONDS,
+        **kwargs,
+    )
+
+
+def _api_get(client: httpx.Client, resource: str, **params: Any) -> dict[str, Any]:
+    """YouTube Data API の list 系を 1 ページ分呼ぶ。失敗は YouTubeAPIError で返す。"""
+    try:
+        response = client.get(f"/{resource}", params=params)
+    except httpx.HTTPError:
+        # 接続失敗・タイムアウトなど。httpx の例外は連鎖させない
+        raise ValueError("YouTube APIに接続できませんでした。時間をおいて再実行してください。") from None
+    if response.status_code >= 400:
+        raise YouTubeAPIError(response.status_code, response.content)
+    return response.json()
+
+
+def _paginate(client: httpx.Client, resource: str, **params: Any):
+    """nextPageToken をたどって、1 ページずつ応答を返す。"""
+    page_token = None
+    while True:
+        page_params = {**params, "pageToken": page_token} if page_token else params
+        response = _api_get(client, resource, **page_params)
+        yield response
+        page_token = response.get("nextPageToken")
+        if not page_token:
+            return
+
+
+def _describe_http_error(e: YouTubeAPIError, api_key: str) -> str:
+    """Build a user-facing message from a YouTubeAPIError.
+
+    Use only the status and reason, and mask the key in case it appears.
+    """
+    status = e.status
+    reason = e.reason
+    message = f"YouTube APIエラー (HTTP {status})"
+    if reason:
+        message += f": {reason}"
+    if api_key:
+        message = message.replace(api_key, "***")
+    return message
+
 
 # YouTube URL patterns
 VIDEO_PATTERNS = [
@@ -30,6 +98,55 @@ VIDEO_PATTERNS = [
     r"youtube\.com/v/([a-zA-Z0-9_-]{11})",
 ]
 PLAYLIST_PATTERN = r"youtube\.com/playlist\?list=([a-zA-Z0-9_-]+)"
+
+# クォータ・レート制限を表す YouTube Data API の reason
+QUOTA_REASONS = {"quotaExceeded", "dailyLimitExceeded", "rateLimitExceeded", "userRateLimitExceeded"}
+# その動画に固有の失敗を表す reason（プレイリスト取り込みでは、その動画だけを飛ばしてよい）
+VIDEO_SPECIFIC_REASONS = {"commentsDisabled", "videoNotFound", "commentThreadNotFound"}
+
+
+class YouTubeVideoSkippableError(ValueError):
+    """その動画に固有の失敗（コメント無効・動画が無いなど）。プレイリストでは飛ばして続ける。"""
+
+
+def _http_error_reasons(error: YouTubeAPIError) -> list[tuple[str, str]]:
+    """エラー応答の本文から (reason, domain) の一覧を取り出す。"""
+    try:
+        data = json.loads(error.content.decode("utf-8"))
+        errors = data["error"].get("errors", [])
+    except (AttributeError, ValueError, KeyError, TypeError):
+        return []
+    if not isinstance(errors, list):
+        return []
+    return [(str(item.get("reason", "")), str(item.get("domain", ""))) for item in errors if isinstance(item, dict)]
+
+
+def _error_from_http_error(error: YouTubeAPIError, video_id: str, api_key: str = "") -> ValueError:
+    """YouTubeAPIError を、status と reason から決めた利用者向けの文言の例外に変える。"""
+    status = error.status
+    reasons = _http_error_reasons(error)
+    reason_names = {reason for reason, _ in reasons}
+
+    if status == 429 or reason_names & QUOTA_REASONS:
+        return ValueError(
+            "YouTube APIの利用上限（クォータまたはレート制限）に達したため、取り込みを中止しました。"
+            "時間をおいて再実行してください。"
+        )
+    if isinstance(status, int) and status >= 500:
+        return ValueError(
+            f"YouTube APIが一時的にエラーを返したため（HTTP {status}）、取り込みを中止しました。"
+            "時間をおいて再実行してください。"
+        )
+    if "commentsDisabled" in reason_names:
+        return YouTubeVideoSkippableError(f"この動画はコメントが無効になっています: {video_id}")
+    if status == 404 or reason_names & VIDEO_SPECIFIC_REASONS:
+        return YouTubeVideoSkippableError(f"動画が見つかりません: {video_id}")
+    # 非公開・メンバー限定などで、その動画のコメントだけを読めない場合
+    if any(reason == "forbidden" and domain.startswith("youtube.") for reason, domain in reasons):
+        return YouTubeVideoSkippableError(f"この動画のコメントを取得する権限がありません: {video_id}")
+    if status == 403:
+        return ValueError("YouTube APIへのアクセスが拒否されました。APIキーの設定を確認してください。")
+    return ValueError(f"{_describe_http_error(error, api_key)}（動画 {video_id} のコメントを取得できませんでした）")
 
 
 def parse_youtube_url(url: str) -> tuple[str | None, str | None]:
@@ -141,38 +258,34 @@ class YouTubePlugin(InputPlugin):
         self, video_id: str, api_key: str, max_results: int, include_replies: bool
     ) -> pl.DataFrame:
         """Fetch comments from a single video."""
-        try:
-            from googleapiclient.discovery import build
-            from googleapiclient.errors import HttpError
-        except ImportError as e:
-            raise ImportError(
-                "google-api-python-client is required for YouTube plugin. "
-                "Install with: pip install google-api-python-client"
-            ) from e
+        with _new_http_client(api_key) as client:
+            return self._fetch_video_comments_with(client, video_id, api_key, max_results, include_replies)
 
-        youtube = build("youtube", "v3", developerKey=api_key)
+    def _fetch_video_comments_with(
+        self, client: httpx.Client, video_id: str, api_key: str, max_results: int, include_replies: bool
+    ) -> pl.DataFrame:
         comments = []
 
         try:
             # First, get video info
-            video_response = youtube.videos().list(part="snippet", id=video_id).execute()
+            video_response = _api_get(client, "videos", part="snippet", id=video_id)
 
             if not video_response.get("items"):
-                raise ValueError(f"Video not found: {video_id}")
+                raise YouTubeVideoSkippableError(f"動画が見つかりません: {video_id}")
 
             video_title = video_response["items"][0]["snippet"]["title"]
 
             # Fetch comment threads
-            request = youtube.commentThreads().list(
+            pages = _paginate(
+                client,
+                "commentThreads",
                 part="snippet,replies",
                 videoId=video_id,
                 maxResults=min(100, max_results),  # API max is 100 per request
                 textFormat="plainText",
             )
 
-            while request and len(comments) < max_results:
-                response = request.execute()
-
+            for response in pages:
                 for item in response.get("items", []):
                     # Top-level comment
                     snippet = item["snippet"]["topLevelComment"]["snippet"]
@@ -213,19 +326,12 @@ class YouTubePlugin(InputPlugin):
                     if len(comments) >= max_results:
                         break
 
-                # Get next page
-                request = youtube.commentThreads().list_next(request, response)
+                if len(comments) >= max_results:
+                    break
 
-        except HttpError as e:
-            if e.resp.status == 403:
-                raise ValueError(
-                    "YouTube APIへのアクセスが拒否されました。APIキーを確認してください。"
-                    "また、この動画のコメントが無効になっている可能性があります。"
-                ) from e
-            elif e.resp.status == 404:
-                raise ValueError(f"動画が見つかりません: {video_id}") from e
-            else:
-                raise ValueError(f"YouTube APIエラー: {e}") from e
+        except YouTubeAPIError as e:
+            # 応答には利用者向けの文言だけを返し、エラーの詳細は連鎖させない
+            raise _error_from_http_error(e, video_id, api_key) from None
 
         logger.info(f"Fetched {len(comments)} comments from YouTube video {video_id}")
         return pl.DataFrame(comments)
@@ -234,51 +340,57 @@ class YouTubePlugin(InputPlugin):
         self, playlist_id: str, api_key: str, max_results: int, include_replies: bool
     ) -> pl.DataFrame:
         """Fetch comments from all videos in a playlist."""
-        try:
-            from googleapiclient.discovery import build
-            from googleapiclient.errors import HttpError
-        except ImportError as e:
-            raise ImportError(
-                "google-api-python-client is required for YouTube plugin. "
-                "Install with: pip install google-api-python-client"
-            ) from e
+        with _new_http_client(api_key) as client:
+            return self._fetch_playlist_comments_with(client, playlist_id, api_key, max_results, include_replies)
 
-        youtube = build("youtube", "v3", developerKey=api_key)
+    def _fetch_playlist_comments_with(
+        self, client: httpx.Client, playlist_id: str, api_key: str, max_results: int, include_replies: bool
+    ) -> pl.DataFrame:
         all_comments = []
 
         try:
             # Get playlist items
-            request = youtube.playlistItems().list(part="snippet", playlistId=playlist_id, maxResults=50)
-
             video_ids = []
-            while request and len(video_ids) < 50:  # Limit to 50 videos
-                response = request.execute()
+            for response in _paginate(client, "playlistItems", part="snippet", playlistId=playlist_id, maxResults=50):
                 for item in response.get("items", []):
                     video_ids.append(item["snippet"]["resourceId"]["videoId"])
-                request = youtube.playlistItems().list_next(request, response)
+                if len(video_ids) >= 50:  # Limit to 50 videos
+                    break
 
             logger.info(f"Found {len(video_ids)} videos in playlist {playlist_id}")
 
             # Fetch comments from each video
             comments_per_video = max(max_results // len(video_ids), 10) if video_ids else max_results
 
+            skipped_video_ids = []
             for video_id in video_ids:
                 try:
-                    video_comments = self._fetch_video_comments(video_id, api_key, comments_per_video, include_replies)
+                    video_comments = self._fetch_video_comments_with(
+                        client, video_id, api_key, comments_per_video, include_replies
+                    )
                     all_comments.append(video_comments)
 
                     if sum(len(df) for df in all_comments) >= max_results:
                         break
-                except ValueError as e:
-                    # Skip videos with disabled comments
+                except YouTubeVideoSkippableError as e:
+                    # コメント無効・動画が無いなど、その動画に固有の失敗だけを飛ばす。
+                    # クォータ超過や一時的なエラーは取り込み全体の失敗として上へ伝える。
                     logger.warning(f"Skipping video {video_id}: {e}")
+                    skipped_video_ids.append(video_id)
                     continue
 
-        except HttpError as e:
-            if e.resp.status == 404:
-                raise ValueError(f"プレイリストが見つかりません: {playlist_id}") from e
+            if video_ids and len(skipped_video_ids) == len(video_ids):
+                raise ValueError(
+                    f"プレイリスト内の動画（{len(video_ids)}本）からコメントを取得できませんでした。"
+                    "コメントが無効か、動画が非公開・削除済みの可能性があります。"
+                )
+
+        except YouTubeAPIError as e:
+            # 応答には利用者向けの文言だけを返し、エラーの詳細は連鎖させない
+            if e.status == 404:
+                raise ValueError(f"プレイリストが見つかりません: {playlist_id}") from None
             else:
-                raise ValueError(f"YouTube APIエラー: {e}") from e
+                raise ValueError(_describe_http_error(e, api_key)) from None
 
         expected_columns: list[tuple[str, pl.DataType, object]] = [
             ("comment-id", pl.Utf8, ""),

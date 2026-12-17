@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -195,22 +196,88 @@ class TestReportSyncService:
         mock_storage_service.download_file.assert_called_once()
 
     def test_download_all_report_results_from_storage_success(
-        self, report_sync_service: ReportSyncService, mock_storage_service: MagicMock
+        self, report_sync_service: ReportSyncService, mock_storage_service: MagicMock, tmp_path: Path
     ):
         """レポート結果ファイルのダウンロードが成功することを確認"""
         # モックの設定
         mock_storage_service.download_directory.return_value = True
 
-        # 実行
-        result = report_sync_service.download_all_report_results_from_storage()
+        # 実行（ステータスファイルが無い = 削除済みレポートは分からないので、何も除外しない）
+        with patch.object(ReportSyncService, "LOCAL_STATUS_FILE_PATH", tmp_path / "missing.json"):
+            result = report_sync_service.download_all_report_results_from_storage()
 
         # 検証
         assert result is True
         mock_storage_service.download_directory.assert_called_once_with(
             str(report_sync_service.REMOTE_REPORT_DIR_PREFIX),
             str(settings.REPORT_DIR),
-            target_suffixes=report_sync_service.PRESERVED_REPORT_FILES,
+            target_suffixes=report_sync_service.STARTUP_REPORT_FILES,
+            exclude_subdirs=(),
         )
+
+    def test_download_all_report_results_skips_reuse_only_artifacts(
+        self, report_sync_service: ReportSyncService, mock_storage_service: MagicMock, tmp_path: Path
+    ):
+        """起動時には、複製でしか使わない embeddings.pkl と初期ラベルを取得しない
+
+        複製は _ensure_source_artifacts で足りないファイルをその場で取得する。一方、CSV ダウンロード・
+        クラスタラベルの編集・編集後の再集計はローカルのファイルを前提にするので、それらは起動時に取る。
+        """
+        mock_storage_service.download_directory.return_value = True
+
+        with patch.object(ReportSyncService, "LOCAL_STATUS_FILE_PATH", tmp_path / "missing.json"):
+            report_sync_service.download_all_report_results_from_storage()
+
+        suffixes = mock_storage_service.download_directory.call_args.kwargs["target_suffixes"]
+        assert "embeddings.pkl" not in suffixes
+        assert "hierarchical_initial_labels.csv" not in suffixes
+        for required in (
+            ".json",
+            "final_result_with_comments.csv",
+            "hierarchical_merge_labels.csv",
+            "args.csv",
+            "relations.csv",
+            "hierarchical_clusters.csv",
+            "hierarchical_overview.txt",
+        ):
+            assert required in suffixes
+
+    def test_download_all_report_results_excludes_deleted_reports(
+        self, report_sync_service: ReportSyncService, mock_storage_service: MagicMock, tmp_path: Path
+    ):
+        """status=deleted（論理削除）のレポートの成果物は起動時に取得しない"""
+        mock_storage_service.download_directory.return_value = True
+        status_file = tmp_path / "report_status.json"
+        status_file.write_text(
+            json.dumps(
+                {
+                    "live": {"slug": "live", "status": "ready"},
+                    "gone": {"slug": "gone", "status": "deleted"},
+                    "broken": {"slug": "broken", "status": "error"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with patch.object(ReportSyncService, "LOCAL_STATUS_FILE_PATH", status_file):
+            result = report_sync_service.download_all_report_results_from_storage()
+
+        assert result is True
+        assert mock_storage_service.download_directory.call_args.kwargs["exclude_subdirs"] == ("gone",)
+
+    def test_download_all_report_results_ignores_unreadable_status_file(
+        self, report_sync_service: ReportSyncService, mock_storage_service: MagicMock, tmp_path: Path
+    ):
+        """ステータスファイルが壊れていても起動時の取得は止めず、何も除外しない"""
+        mock_storage_service.download_directory.return_value = True
+        status_file = tmp_path / "report_status.json"
+        status_file.write_text("{not json", encoding="utf-8")
+
+        with patch.object(ReportSyncService, "LOCAL_STATUS_FILE_PATH", status_file):
+            result = report_sync_service.download_all_report_results_from_storage()
+
+        assert result is True
+        assert mock_storage_service.download_directory.call_args.kwargs["exclude_subdirs"] == ()
 
     def test_download_all_report_results_from_storage_file_not_found(
         self, report_sync_service: ReportSyncService, mock_storage_service: MagicMock
@@ -313,6 +380,28 @@ class TestReportSyncService:
         assert (slug_dir / "hierarchical_result.json").exists()
         assert not (slug_dir / "report.html").exists()
 
+    def test_cleanup_report_files_removes_leftover_download_temp_files(
+        self, report_sync_service: ReportSyncService, tmp_path: Path
+    ):
+        """ダウンロード途中で残った一時ファイルは、元の名前が保持対象（.json など）でも保持しない"""
+        from src.services.storage import DOWNLOAD_TEMP_SUFFIX
+
+        slug_dir = tmp_path / "test-slug"
+        slug_dir.mkdir()
+        (slug_dir / "hierarchical_result.json").write_text("{}", encoding="utf-8")
+        leftovers = [
+            slug_dir / f".hierarchical_result.json.x1{DOWNLOAD_TEMP_SUFFIX}",
+            slug_dir / f".embeddings.pkl.x2{DOWNLOAD_TEMP_SUFFIX}",
+        ]
+        for path in leftovers:
+            path.write_text("partial", encoding="utf-8")
+            assert not path.name.endswith(ReportSyncService.PRESERVED_REPORT_FILES)
+
+        assert report_sync_service._cleanup_report_files(slug_dir) is True
+
+        assert (slug_dir / "hierarchical_result.json").exists()
+        assert not any(path.exists() for path in leftovers)
+
     def test_cleanup_report_files_exception(self, report_sync_service: ReportSyncService, monkeypatch):
         """存在しないディレクトリを指定した場合、Falseが返されることを確認"""
         # 存在しないディレクトリパス
@@ -341,3 +430,88 @@ class TestReportSyncService:
         # 検証
         assert result is True
         assert not mock_input_file.exists()  # ファイルが削除されている
+
+
+class TestEnsureLocalReportFiles:
+    """タスクを入れ替えたあと、手元に無いファイルだけをストレージから補う"""
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, tmp_path: Path):
+        from src.services import report_sync
+        from src.tenant import reset_tenant, set_tenant
+
+        report_sync._restored_reports.clear()
+        token = set_tenant("ashisuto")
+        with (
+            patch.object(settings, "REPORT_DIR", tmp_path / "outputs"),
+            patch.object(settings, "CONFIG_DIR", tmp_path / "configs"),
+            patch.object(settings, "INPUT_DIR", tmp_path / "inputs"),
+        ):
+            yield
+        reset_tenant(token)
+        report_sync._restored_reports.clear()
+
+    @pytest.fixture
+    def storage(self):
+        storage = MagicMock()
+
+        def download_directory(remote_prefix, local_dir, target_suffixes=()):
+            assert remote_prefix == "outputs/slug-a"
+            for name, body in {"hierarchical_result.json": "remote", "hierarchical_merge_labels.csv": "remote"}.items():
+                (Path(local_dir) / name).write_text(body, encoding="utf-8")
+            return True
+
+        def download_file(remote_path, local_path):
+            Path(local_path).parent.mkdir(parents=True, exist_ok=True)
+            Path(local_path).write_text(f"remote:{remote_path}", encoding="utf-8")
+            return True
+
+        storage.download_directory.side_effect = download_directory
+        storage.download_file.side_effect = download_file
+        return storage
+
+    def test_downloads_missing_files_and_keeps_local_edits(self, storage: MagicMock):
+        """手元のファイルはストレージに未反映の編集を含みうるので、上書きしない"""
+        local_labels = settings.REPORT_DIR / "slug-a" / "hierarchical_merge_labels.csv"
+        local_labels.parent.mkdir(parents=True)
+        local_labels.write_text("local", encoding="utf-8")
+
+        with patch("src.services.report_sync.get_storage_service", return_value=storage):
+            ReportSyncService().ensure_local_report_files("slug-a")
+
+        assert local_labels.read_text(encoding="utf-8") == "local"
+        assert (settings.REPORT_DIR / "slug-a" / "hierarchical_result.json").read_text(encoding="utf-8") == "remote"
+        assert (settings.CONFIG_DIR / "slug-a.json").read_text(encoding="utf-8") == "remote:configs/slug-a.json"
+        assert (settings.INPUT_DIR / "slug-a.csv").read_text(encoding="utf-8") == "remote:inputs/slug-a.csv"
+
+    def test_restores_once_per_process(self, storage: MagicMock):
+        with patch("src.services.report_sync.get_storage_service", return_value=storage):
+            ReportSyncService().ensure_local_report_files("slug-a")
+            ReportSyncService().ensure_local_report_files("slug-a")
+
+        storage.download_directory.assert_called_once()
+
+    def test_does_nothing_without_tenant(self, storage: MagicMock):
+        """テナントが空のときは、他テナントのプレフィックスを探さない"""
+        from src.tenant import reset_tenant, set_tenant
+
+        token = set_tenant(None)
+        try:
+            with patch("src.services.report_sync.get_storage_service", return_value=storage):
+                ReportSyncService().ensure_local_report_files("slug-a")
+        finally:
+            reset_tenant(token)
+
+        storage.download_directory.assert_not_called()
+        storage.download_file.assert_not_called()
+
+    def test_sync_report_file_to_storage(self, storage: MagicMock):
+        path = settings.REPORT_DIR / "slug-a" / "visualization_config.json"
+        path.parent.mkdir(parents=True)
+        path.write_text("{}", encoding="utf-8")
+        storage.upload_file.return_value = True
+
+        with patch("src.services.report_sync.get_storage_service", return_value=storage):
+            assert ReportSyncService().sync_report_file_to_storage("slug-a", "visualization_config.json") is True
+
+        storage.upload_file.assert_called_once_with(str(path), "outputs/slug-a/visualization_config.json")

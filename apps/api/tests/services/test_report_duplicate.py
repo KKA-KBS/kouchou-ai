@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -168,6 +169,88 @@ def test_build_analysis_core_config_preserves_embedding_model():
     assert config["embedding"] == {"model": "text-embedding-3-large"}
 
 
+def test_embedded_config_keeps_original_comments_flag():
+    """複製元が元コメント公開を ON にしていたら、同じ入力データを使う複製先にも引き継ぐ。"""
+    from src.services import report_duplicate
+
+    embedded_config = {
+        "input": "source",
+        "question": "Source title",
+        "intro": "Source description",
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "enable_original_comments": True,
+        "extraction": {"prompt": "extract"},
+        "hierarchical_overview": {"prompt": "overview"},
+        "hierarchical_aggregation": {},
+    }
+
+    config = report_duplicate._build_analysis_core_config_from_embedded_config(embedded_config)
+
+    assert config["enable_original_comments"] is True
+
+
+def test_apply_overrides_original_comments_flag():
+    from src.schemas.admin_report import ReportDuplicateOverrides
+    from src.services import report_duplicate
+
+    config = {"analysis_mode": "hierarchical", "enable_original_comments": True}
+
+    assert (
+        report_duplicate._apply_overrides(dict(config), ReportDuplicateOverrides())["enable_original_comments"] is True
+    )
+    result = report_duplicate._apply_overrides(dict(config), ReportDuplicateOverrides(enable_original_comments=False))
+    assert result["enable_original_comments"] is False
+
+
+def test_apply_overrides_workers_reaches_labelling_steps():
+    """複製で並列実行数を変えると、抽出だけでなく初期・統合ラベリングにも効く。
+
+    作成時 (report_launcher._build_config) は workers を extraction と 2 つのラベリングに
+    入れるので、複製でも同じ 3 か所に反映しないと、ラベリングが複製元の並列数で走る。
+    """
+    from src.schemas.admin_report import ReportDuplicateOverrides
+    from src.services import report_duplicate
+
+    config = {
+        "analysis_mode": "hierarchical",
+        "extraction": {"prompt": "extract", "workers": 30},
+        "hierarchical_clustering": {"cluster_nums": [3, 6]},
+        "hierarchical_initial_labelling": {"prompt": "initial", "sampling_num": 30, "workers": 30},
+        "hierarchical_merge_labelling": {"prompt": "merge", "sampling_num": 30, "workers": 30},
+        "hierarchical_overview": {"prompt": "overview"},
+        "hierarchical_aggregation": {"sampling_num": 30},
+    }
+
+    result = report_duplicate._apply_overrides(config, ReportDuplicateOverrides(workers=2))
+
+    assert result["extraction"]["workers"] == 2
+    assert result["hierarchical_initial_labelling"]["workers"] == 2
+    assert result["hierarchical_merge_labelling"]["workers"] == 2
+    # sampling_num はラベリング・集計のサンプル数で、並列数とは別物なので変えない。
+    assert result["hierarchical_initial_labelling"]["sampling_num"] == 30
+    assert result["hierarchical_aggregation"]["sampling_num"] == 30
+
+
+def test_apply_overrides_workers_does_not_create_labelling_sections_for_llm_grouping():
+    """llm_grouping の config にはラベリングのセクションが無いので、workers の変更で作らない。"""
+    from src.schemas.admin_report import ReportDuplicateOverrides
+    from src.services import report_duplicate
+
+    config = {
+        "analysis_mode": "llm_grouping",
+        "extraction": {"prompt": "extract", "workers": 30},
+        "hierarchical_overview": {"prompt": "overview"},
+        "hierarchical_aggregation": {"sampling_num": 30},
+    }
+
+    result = report_duplicate._apply_overrides(config, ReportDuplicateOverrides(workers=2))
+
+    assert result["extraction"]["workers"] == 2
+    assert "hierarchical_initial_labelling" not in result
+    assert "hierarchical_merge_labelling" not in result
+
+
 # ---------------------------------------------------------------------------
 # 再利用での複製後に、analysis-core が中間成果物を本当に再利用するか
 # ---------------------------------------------------------------------------
@@ -227,13 +310,17 @@ def _create_source_report(analysis_mode: str):
 
 
 def _run_analysis_core(env, config_path, only=None) -> None:
-    """analysis-core の initialization / run_step / termination で複製元の status を書く
+    """analysis-core を本番と同じ入口（from_config → run_default）で動かし、複製元の status を書く
 
-    LLM や埋め込みを呼ばないよう、各ステップの中身だけを成果物ファイルを書く処理に差し替える。
+    LLM や埋め込みを呼ばないよう、ワークフローの実行だけを、各工程の成果物ファイルを書く偽物に差し替える。
+    status の書き込み（完了記録・前回分の引き継ぎ）は本物の run_workflow が行う。
     """
-    from analysis_core.core import get_specs, initialization, run_step, termination
+    from analysis_core import PipelineOrchestrator
+    from analysis_core.core import get_specs
+    from analysis_core.plugin import StepOutputs
+    from analysis_core.workflow.definition import StepResult, WorkflowResult
 
-    config = initialization(
+    orchestrator = PipelineOrchestrator.from_config(
         config_path,
         only=only,
         skip_interaction=True,
@@ -242,19 +329,38 @@ def _run_analysis_core(env, config_path, only=None) -> None:
         output_base_dir=env.reports,
         input_base_dir=env.inputs,
     )
-    output_dir = env.reports / config["output_dir"]
+    output_dir = env.reports / orchestrator.config["output_dir"]
+    specs = {spec["step"]: spec for spec in get_specs()}
+    # ワークフローの工程名と、status・specs の工程名の対応（同名のものは省略）
+    plan_step_names = {
+        "clustering": "hierarchical_clustering",
+        "initial_labelling": "hierarchical_initial_labelling",
+        "merge_labelling": "hierarchical_merge_labelling",
+        "overview": "hierarchical_overview",
+        "aggregation": "hierarchical_aggregation",
+        "visualization": "hierarchical_visualization",
+    }
 
-    def fake_step(spec):
-        def run(_config):
-            # 本物のステップと同じく、spec が宣言する成果物（filename と extra_files）をすべて書く
-            for name in (spec["filename"], *spec.get("extra_files", [])):
-                (output_dir / name).write_text(spec["step"], encoding="utf-8")
+    class FileWritingEngine:
+        def run(self, workflow, config, ctx, on_step_start=None, on_step_complete=None, skip_steps=None):
+            result = WorkflowResult(workflow_id=workflow.id)
+            for step in workflow.steps:
+                on_step_start(step.id)
+                if step.id in (skip_steps or set()):
+                    step_result = StepResult(step_id=step.id, success=True, skipped=True)
+                else:
+                    # 本物の工程と同じく、spec が宣言する成果物（filename と extra_files）をすべて書く
+                    spec = specs[plan_step_names.get(step.id, step.id)]
+                    for name in (spec["filename"], *spec.get("extra_files", [])):
+                        (output_dir / name).write_text(spec["step"], encoding="utf-8")
+                    step_result = StepResult(step_id=step.id, success=True, outputs=StepOutputs())
+                result.step_results[step.id] = step_result
+                on_step_complete(step.id, step_result)
+            return result
 
-        return run
-
-    for spec in get_specs():
-        run_step(spec["step"], fake_step(spec), config, env.reports)
-    termination(config, None, env.reports)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("analysis_core.workflow.WorkflowEngine", FileWritingEngine)
+        assert orchestrator.run_default().success
 
 
 def _duplicate_with_reuse(env, overrides=None):
@@ -349,3 +455,326 @@ def test_duplicate_with_reuse_reruns_extraction_when_input_is_rebuilt(reuse_env)
     plan = _plan(reuse_env, new_config_path)
     assert plan["extraction"]["run"] is True
     assert plan["extraction"]["reason"] == "some parameters changed: input"
+
+
+# v2.0.0 の API の _build_config が書いた config を最小化したもの（provider キーが無い）。
+# v2.1.0 より前に作ったレポートの configs/<slug>.json はこの形のまま残っている。
+LEGACY_V200_CONFIG = {
+    "name": SOURCE_SLUG,
+    "input": SOURCE_SLUG,
+    "question": "Q",
+    "intro": "intro",
+    "model": "gpt-4o-mini",
+    "is_pubcom": True,
+    "extraction": {"prompt": "e", "workers": 2, "limit": COMMENT_COUNT},
+    "hierarchical_clustering": {"cluster_nums": [3, 6]},
+    "hierarchical_initial_labelling": {"prompt": "i", "sampling_num": 30, "workers": 2},
+    "hierarchical_merge_labelling": {"prompt": "m", "sampling_num": 30, "workers": 2},
+    "hierarchical_overview": {"prompt": "o"},
+    "hierarchical_aggregation": {"sampling_num": 2},
+}
+
+
+@pytest.mark.parametrize("reuse_enabled", [True, False], ids=["reuse", "no-reuse"])
+def test_duplicate_legacy_config_without_provider_runs_with_openai(reuse_env, monkeypatch, reuse_enabled):
+    """provider の無い v2.0.x の config を複製しても、LLM のステップに provider=openai が渡る
+
+    provider を補わないと、analysis-core が status に "provider": None を書き、
+    抽出や overview が「Unknown provider: None」で失敗していた。
+    """
+    from analysis_core.compat import create_step_context_from_config
+    from analysis_core.core import initialization
+
+    from src.schemas.admin_report import ReportDuplicateRequest, ReportDuplicateReuse
+    from src.services import report_duplicate
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    reuse_env.configs.mkdir(parents=True)
+    reuse_env.inputs.mkdir(parents=True)
+    (reuse_env.configs / f"{SOURCE_SLUG}.json").write_text(json.dumps(LEGACY_V200_CONFIG), encoding="utf-8")
+    rows = "".join(f"c{i},comment {i}\n" for i in range(COMMENT_COUNT))
+    (reuse_env.inputs / f"{SOURCE_SLUG}.csv").write_text("comment-id,comment-body\n" + rows, encoding="utf-8")
+    (reuse_env.reports / SOURCE_SLUG).mkdir(parents=True)
+
+    payload = ReportDuplicateRequest(new_slug=NEW_SLUG, reuse=ReportDuplicateReuse(enabled=reuse_enabled))
+    report_duplicate.duplicate_report(SOURCE_SLUG, payload)
+    new_config_path = reuse_env.launched[-1]
+
+    assert json.loads(new_config_path.read_text(encoding="utf-8"))["provider"] == "openai"
+
+    config = initialization(
+        new_config_path,
+        skip_interaction=True,
+        without_html=True,
+        output_base_dir=reuse_env.reports,
+        input_base_dir=reuse_env.inputs,
+    )
+    # 工程（プラグイン）は StepContext の provider を使う
+    ctx = create_step_context_from_config(config, output_base_dir=reuse_env.reports)
+    assert ctx.provider == "openai"
+
+
+# v4.0.0 のタグの API で作ったレポートの embeddings.pkl（pandas の DataFrame の pickle）を最小化したもの
+LEGACY_PANDAS_EMBEDDINGS = (
+    Path(__file__).resolve().parents[4]
+    / "packages"
+    / "analysis-core"
+    / "tests"
+    / "fixtures"
+    / "legacy_embeddings_pandas_dataframe.pkl"
+)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "embedding_reruns"),
+    [
+        pytest.param({"cluster": [3, 6]}, True, id="cluster-changed"),
+        pytest.param(None, False, id="unchanged"),
+    ],
+)
+def test_duplicate_with_reuse_regenerates_legacy_pandas_embeddings(reuse_env, overrides, embedding_reruns):
+    """v4.0.0 以前のレポート（embeddings.pkl が pandas の pickle）を再利用で複製する。
+
+    pandas が無い今の環境では、この pickle を読むクラスタリングが「No module named 'pandas'」で
+    失敗していた。クラスタリングが走る複製では embedding から作り直し、抽出（LLM）は再利用する。
+    クラスタリングが走らない複製では作り直さない。
+    """
+    source_config_path = _create_source_report("hierarchical")
+    _run_analysis_core(reuse_env, source_config_path)
+    (reuse_env.reports / SOURCE_SLUG / "embeddings.pkl").write_bytes(LEGACY_PANDAS_EMBEDDINGS.read_bytes())
+
+    new_config_path = _duplicate_with_reuse(reuse_env, overrides)
+
+    plan = _plan(reuse_env, new_config_path)
+    assert plan["extraction"]["run"] is False
+    assert plan["embedding"]["run"] is embedding_reruns
+    assert plan["hierarchical_clustering"]["run"] is embedding_reruns
+    if embedding_reruns:
+        assert "pandas" in plan["embedding"]["reason"]
+
+
+def _setup_umap_saving_env(monkeypatch, tmp_path, source_config=None, embedded_config=None):
+    """複製元を config ファイル、または hierarchical_result.json の埋め込み config で用意する。"""
+    from src.services import report_duplicate
+
+    env = SimpleNamespace(reports=tmp_path / "reports", configs=tmp_path / "configs", inputs=tmp_path / "inputs")
+    (env.reports / "old").mkdir(parents=True)
+    env.configs.mkdir(parents=True)
+    env.inputs.mkdir(parents=True)
+    monkeypatch.setattr(report_duplicate.settings, "REPORT_DIR", env.reports)
+    monkeypatch.setattr(report_duplicate.settings, "CONFIG_DIR", env.configs)
+    monkeypatch.setattr(report_duplicate.settings, "INPUT_DIR", env.inputs)
+    if source_config is not None:
+        (env.configs / "old.json").write_text(json.dumps(source_config), encoding="utf-8")
+    else:
+        (env.reports / "old" / "hierarchical_result.json").write_text(
+            json.dumps({"config": embedded_config, "arguments": []}), encoding="utf-8"
+        )
+    (env.inputs / "old.csv").write_text("comment-id,comment-body\n1,hello\n", encoding="utf-8")
+    for name in report_duplicate.REUSE_ARTIFACTS + ("hierarchical_status.json",):
+        (env.reports / "old" / name).write_text("{}" if name.endswith(".json") else name, encoding="utf-8")
+
+    monkeypatch.setattr(report_duplicate, "ReportSyncService", MagicMock())
+    monkeypatch.setattr(report_duplicate, "slug_exists", lambda slug: False)
+    monkeypatch.setattr(report_duplicate, "validate_slug", lambda slug: None)
+    monkeypatch.setattr(report_duplicate, "add_new_report_to_status_from_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(report_duplicate, "launch_report_generation_from_config", lambda *args, **kwargs: None)
+    return report_duplicate, env
+
+
+# #1104 より前に API で作ったレポートの config ファイル（save_umap_model を持たない）
+_CONFIG_WITHOUT_SAVE_FLAG = {
+    "name": "old",
+    "input": "old",
+    "question": "Q",
+    "intro": "I",
+    "provider": "openai",
+    "model": "gpt-4o-mini",
+    "extraction": {"workers": 2, "prompt": "extract"},
+    "hierarchical_clustering": {"cluster_nums": [2, 4]},
+}
+
+
+def _duplicate(report_duplicate, reuse: bool, cluster: list[int] | None):
+    from src.schemas.admin_report import ReportDuplicateOverrides, ReportDuplicateRequest, ReportDuplicateReuse
+
+    report_duplicate.duplicate_report(
+        "old",
+        ReportDuplicateRequest(
+            new_slug="copy",
+            reuse=ReportDuplicateReuse(enabled=reuse),
+            overrides=ReportDuplicateOverrides(cluster=cluster),
+        ),
+    )
+
+
+@pytest.mark.parametrize(("reuse", "cluster"), [(False, None), (False, [3, 9]), (True, [3, 9])])
+def test_duplicate_from_config_file_without_save_flag_does_not_save_umap_model(monkeypatch, tmp_path, reuse, cluster):
+    """複製元の config ファイルが save_umap_model を持たなくても、複製では umap_model.pkl を保存させない。
+
+    clustering が再実行される複製（reuse 無効、またはクラスタ数の変更）で、analysis-core の既定 true が
+    使われると、Web 経路では読まれない umap_model.pkl が保存・アップロードされる。
+    """
+    report_duplicate, env = _setup_umap_saving_env(monkeypatch, tmp_path, source_config=_CONFIG_WITHOUT_SAVE_FLAG)
+
+    _duplicate(report_duplicate, reuse, cluster)
+
+    written = json.loads((env.configs / "copy.json").read_text(encoding="utf-8"))
+    assert written["hierarchical_clustering"]["save_umap_model"] is False
+    assert written["hierarchical_clustering"]["cluster_nums"] == (cluster or [2, 4])
+
+
+@pytest.mark.parametrize("section", [None, "missing"])
+def test_duplicate_hierarchical_config_without_clustering_section_does_not_save_umap_model(
+    monkeypatch, tmp_path, section
+):
+    """hierarchical_clustering の無い（または null の）config でも、analysis-core の既定 true に任せない。"""
+    source_config = {key: value for key, value in _CONFIG_WITHOUT_SAVE_FLAG.items() if key != "hierarchical_clustering"}
+    if section is None:
+        source_config["hierarchical_clustering"] = None
+    report_duplicate, env = _setup_umap_saving_env(monkeypatch, tmp_path, source_config=source_config)
+
+    _duplicate(report_duplicate, reuse=False, cluster=None)
+
+    written = json.loads((env.configs / "copy.json").read_text(encoding="utf-8"))
+    assert written["hierarchical_clustering"] == {"save_umap_model": False}
+
+
+def test_duplicate_keeps_explicit_save_umap_model_true(monkeypatch, tmp_path):
+    """config に明示した save_umap_model: true（手で有効にしたもの）は、複製でも引き継ぐ。"""
+    source_config = {
+        **_CONFIG_WITHOUT_SAVE_FLAG,
+        "hierarchical_clustering": {"cluster_nums": [2, 4], "save_umap_model": True},
+    }
+    report_duplicate, env = _setup_umap_saving_env(monkeypatch, tmp_path, source_config=source_config)
+
+    _duplicate(report_duplicate, reuse=False, cluster=None)
+
+    written = json.loads((env.configs / "copy.json").read_text(encoding="utf-8"))
+    assert written["hierarchical_clustering"]["save_umap_model"] is True
+
+
+def test_duplicate_treats_null_save_umap_model_as_unset(monkeypatch, tmp_path):
+    """save_umap_model: null は analysis-core では保存する扱いなので、未指定と同じく false にする。"""
+    source_config = {
+        **_CONFIG_WITHOUT_SAVE_FLAG,
+        "hierarchical_clustering": {"cluster_nums": [2, 4], "save_umap_model": None},
+    }
+    report_duplicate, env = _setup_umap_saving_env(monkeypatch, tmp_path, source_config=source_config)
+
+    _duplicate(report_duplicate, reuse=False, cluster=None)
+
+    written = json.loads((env.configs / "copy.json").read_text(encoding="utf-8"))
+    assert written["hierarchical_clustering"]["save_umap_model"] is False
+
+
+def test_duplicate_from_embedded_config_does_not_save_umap_model(monkeypatch, tmp_path):
+    embedded = {
+        "name": "old",
+        "input": "old",
+        "question": "Q",
+        "intro": "I",
+        "model": "gpt-4o-mini",
+        "provider": "openai",
+        "analysis_mode": "hierarchical",
+        "extraction": {"prompt": "p", "workers": 1, "limit": 2},
+        "hierarchical_clustering": {"cluster_nums": [2, 4]},
+        "hierarchical_initial_labelling": {"prompt": "i", "sampling_num": 30, "workers": 1},
+        "hierarchical_merge_labelling": {"prompt": "m", "sampling_num": 30, "workers": 1},
+        "hierarchical_overview": {"prompt": "ov"},
+        "hierarchical_aggregation": {"sampling_num": 5000},
+    }
+    report_duplicate, env = _setup_umap_saving_env(monkeypatch, tmp_path, embedded_config=embedded)
+
+    _duplicate(report_duplicate, reuse=False, cluster=None)
+
+    written = json.loads((env.configs / "copy.json").read_text(encoding="utf-8"))
+    assert written["hierarchical_clustering"] == {"cluster_nums": [2, 4], "save_umap_model": False}
+
+
+def test_duplicate_llm_grouping_config_gets_no_clustering_section(monkeypatch, tmp_path):
+    source_config = {
+        key: value for key, value in _CONFIG_WITHOUT_SAVE_FLAG.items() if key != "hierarchical_clustering"
+    } | {"analysis_mode": "llm_grouping", "llm_grouping": {"group_count": 5}}
+    report_duplicate, env = _setup_umap_saving_env(monkeypatch, tmp_path, source_config=source_config)
+
+    _duplicate(report_duplicate, reuse=False, cluster=None)
+
+    written = json.loads((env.configs / "copy.json").read_text(encoding="utf-8"))
+    assert "hierarchical_clustering" not in written
+
+
+def test_ensure_source_artifacts_redownloads_empty_files(monkeypatch, tmp_path):
+    """前回のダウンロード失敗などで 0 バイトになっている成果物は、無いものとして取り直す"""
+    from src.services import report_duplicate
+
+    monkeypatch.setattr(report_duplicate.settings, "REPORT_DIR", tmp_path)
+    source_dir = tmp_path / SOURCE_SLUG
+    source_dir.mkdir()
+    (source_dir / "embeddings.pkl").write_bytes(b"")
+    (source_dir / "args.csv").write_text("arg-id,argument\n", encoding="utf-8")
+
+    sync_service = MagicMock()
+
+    def download(slug, names):
+        for name in names:
+            (tmp_path / slug / name).write_bytes(b"downloaded")
+        return True
+
+    sync_service.download_report_artifacts.side_effect = download
+    monkeypatch.setattr(report_duplicate, "ReportSyncService", lambda: sync_service)
+
+    usable = report_duplicate._ensure_source_artifacts(SOURCE_SLUG, ("args.csv", "embeddings.pkl", "relations.csv"))
+
+    sync_service.download_report_artifacts.assert_called_once_with(SOURCE_SLUG, ["embeddings.pkl", "relations.csv"])
+    assert (source_dir / "embeddings.pkl").read_bytes() == b"downloaded"
+    assert usable == {"args.csv", "embeddings.pkl", "relations.csv"}
+
+
+def test_ensure_source_artifacts_excludes_files_that_could_not_be_fetched(monkeypatch, tmp_path):
+    """取得に失敗した成果物と、取得しても 0 バイトの成果物は、使えるものに含めない"""
+    from src.services import report_duplicate
+
+    monkeypatch.setattr(report_duplicate.settings, "REPORT_DIR", tmp_path)
+    source_dir = tmp_path / SOURCE_SLUG
+    source_dir.mkdir()
+    (source_dir / "args.csv").write_text("arg-id,argument\n", encoding="utf-8")
+
+    sync_service = MagicMock()
+
+    def download(slug, names):
+        # embeddings.pkl は取れず、relations.csv は空のものしか無かった
+        (tmp_path / slug / "relations.csv").write_bytes(b"")
+        return False
+
+    sync_service.download_report_artifacts.side_effect = download
+    monkeypatch.setattr(report_duplicate, "ReportSyncService", lambda: sync_service)
+
+    usable = report_duplicate._ensure_source_artifacts(SOURCE_SLUG, ("args.csv", "embeddings.pkl", "relations.csv"))
+
+    assert usable == {"args.csv"}
+
+
+def test_duplicate_with_reuse_recomputes_embedding_when_source_embeddings_are_empty(reuse_env):
+    """複製元の embeddings.pkl が 0 バイトで取り直せない場合は、コピーせずに embedding からやり直させる"""
+    from src.services import report_duplicate
+
+    source_config_path = _create_source_report("hierarchical")
+    _run_analysis_core(reuse_env, source_config_path)
+    (reuse_env.reports / SOURCE_SLUG / "embeddings.pkl").write_bytes(b"")
+    report_duplicate.ReportSyncService.return_value.download_report_artifacts.return_value = False
+
+    new_config_path = _duplicate_with_reuse(reuse_env)
+
+    assert not (reuse_env.reports / NEW_SLUG / "embeddings.pkl").exists()
+    assert (reuse_env.reports / NEW_SLUG / "args.csv").exists()
+    plan = _plan(reuse_env, new_config_path)
+    # 抽出は再利用し、embedding とその下流をやり直す
+    assert [step for step, decision in plan.items() if decision["run"]] == [
+        "embedding",
+        "hierarchical_clustering",
+        "hierarchical_initial_labelling",
+        "hierarchical_merge_labelling",
+        "hierarchical_overview",
+        "hierarchical_aggregation",
+    ]

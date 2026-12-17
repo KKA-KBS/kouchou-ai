@@ -1,7 +1,10 @@
 import { getApiBaseUrl } from "@/app/utils/api";
 import { getClusterNum } from "@/app/utils/cluster-num";
+import { getCommentNum } from "@/app/utils/comment-num";
+import { getMessages } from "@/lib/i18n/messages";
 import type { Result } from "@/type";
 import { ImageResponse } from "next/og";
+import { publicApiHeaders } from "../apiHeaders";
 
 export const size = {
   width: 1200,
@@ -83,14 +86,12 @@ export async function fetchApiWithRetry(
 
 export const OpImage = async (slug: string) => {
   // Use the retry function for the API fetch
+  const apiHeaders = await publicApiHeaders();
   const [font400, font700, apiResponse] = await Promise.all([
     fetchFont(400),
     fetchFont(700),
     fetchApiWithRetry(`${getApiBaseUrl()}/reports/${slug}`, {
-      headers: {
-        "x-api-key": process.env.NEXT_PUBLIC_PUBLIC_API_KEY || "",
-        "Content-Type": "application/json",
-      },
+      headers: apiHeaders,
     }),
   ]);
 
@@ -192,8 +193,14 @@ function Stats({
   result: Result;
   clusterNum: Record<number, number>;
 }) {
+  // 旧形式のレポートには入力コメント数が無い（#1275）。無いときは欄ごと出さない
+  const commentNum = getCommentNum(result);
   const level1ClusterNum = clusterNum[1] ?? 0;
   const level2ClusterNum = clusterNum[2];
+  const groupCounts = [
+    { level: 1, count: level1ClusterNum },
+    { level: 2, count: level2ClusterNum },
+  ];
   return (
     <div
       style={{
@@ -204,31 +211,33 @@ function Stats({
         fontWeight: "400",
       }}
     >
-      <div style={{ display: "flex", flexDirection: "column" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-          {/* https://lucide.dev/icons/message-circle-warning */}
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            role="img"
-            aria-label="コメント数"
-            width="30"
-            height="30"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            className="lucide lucide-message-circle-warning"
-          >
-            <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
-            <path d="M12 8v4" />
-            <path d="M12 16h.01" />
-          </svg>
-          <div style={{ fontWeight: "400" }}>{result.comment_num.toLocaleString()}</div>
+      {commentNum !== undefined && (
+        <div style={{ display: "flex", flexDirection: "column" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+            {/* https://lucide.dev/icons/message-circle-warning */}
+            <svg
+              xmlns="http://www.w3.org/2000/svg"
+              role="img"
+              aria-label="コメント数"
+              width="30"
+              height="30"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              className="lucide lucide-message-circle-warning"
+            >
+              <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
+              <path d="M12 8v4" />
+              <path d="M12 16h.01" />
+            </svg>
+            <div style={{ fontWeight: "400" }}>{commentNum.toLocaleString()}</div>
+          </div>
+          <div style={{ fontSize: 18, marginLeft: "36px" }}>コメント数</div>
         </div>
-        <div style={{ fontSize: 18, marginLeft: "36px" }}>コメント数</div>
-      </div>
+      )}
       <div style={{ display: "flex", flexDirection: "column" }}>
         <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
           {/* https://lucide.dev/icons/messages-square */}
@@ -274,9 +283,17 @@ function Stats({
             <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
             <path d="m9 14 2 2 4-4" />
           </svg>
-          <div style={{ display: "flex" }}>
-            {level1ClusterNum.toLocaleString()}
-            {level2ClusterNum !== undefined ? `→${level2ClusterNum.toLocaleString()}` : ""}
+          <div style={{ display: "flex", gap: "1rem" }}>
+            {groupCounts.map(({ level, count }) =>
+              count === undefined ? null : (
+                <div key={level} style={{ display: "flex", flexDirection: "column", alignItems: "center" }}>
+                  {level2ClusterNum !== undefined && (
+                    <div style={{ fontSize: 18 }}>{getMessages("ja").clusterLevelLabel(level)}</div>
+                  )}
+                  <div>{count.toLocaleString()}</div>
+                </div>
+              ),
+            )}
           </div>
         </div>
         <div style={{ fontSize: 18, marginLeft: "40px" }}>集約した意見グループ数</div>

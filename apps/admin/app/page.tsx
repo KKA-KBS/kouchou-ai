@@ -2,6 +2,8 @@ import { Header } from "@/components/Header";
 import type { Report } from "@/type";
 import { Box, Code, Heading, Text, VStack } from "@chakra-ui/react";
 import { PageContent } from "./_components/PageContent";
+import { adminTenantGate } from "./tenantGate";
+import { adminApiHeaders } from "./utils/adminHeaders";
 import { getApiBaseUrl } from "./utils/api";
 
 type ErrorInfo = {
@@ -36,7 +38,7 @@ function getHttpErrorInfo(status: number, apiUrl: string): ErrorInfo {
     case 401:
       return {
         title: "認証に失敗しました",
-        description: "APIキーが無効または設定されていません。環境変数 NEXT_PUBLIC_ADMIN_API_KEY を確認してください。",
+        description: "APIキーが無効または設定されていません。環境変数 ADMIN_API_KEY を確認してください。",
       };
     case 403:
       return {
@@ -88,13 +90,27 @@ function ErrorDisplay({ errorInfo }: { errorInfo: ErrorInfo }) {
 }
 
 export default async function Page() {
+  const gate = await adminTenantGate("/");
+  if (gate === "member") {
+    return (
+      <Box className="container" bgColor="bg.secondary">
+        <Header />
+        <Box mx="auto" maxW="600px" px="6" py="12">
+          <Heading textAlign="center" fontSize="xl">
+            このテナントの管理者ではありません
+          </Heading>
+        </Box>
+      </Box>
+    );
+  }
+
   const apiUrl = getApiBaseUrl();
 
   try {
     const response = await fetch(`${apiUrl}/admin/reports`, {
       method: "GET",
       headers: {
-        "x-api-key": process.env.NEXT_PUBLIC_ADMIN_API_KEY || "",
+        ...(await adminApiHeaders()),
         "Content-Type": "application/json",
       },
       cache: "no-store",

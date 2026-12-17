@@ -36,6 +36,8 @@ def _initialized_config(tmp_path, specs_path=HIERARCHICAL_SPECS, **overrides):
 
 def _completed_status(config, specs, completed="2026-01-01T00:00:00"):
     """Status of a previous run that completed every step with the given config."""
+    from analysis_core.core.orchestration import snapshot_global_params
+
     return {
         "status": "completed",
         "completed_jobs": [
@@ -43,9 +45,7 @@ def _completed_status(config, specs, completed="2026-01-01T00:00:00"):
                 "step": spec["step"],
                 "completed": completed,
                 "params": dict(config[spec["step"]]),
-                "global_params": {
-                    k: config.get(k) for k in ("input", "question", "intro", "is_pubcom", "enable_source_link")
-                },
+                "global_params": snapshot_global_params(config),
             }
             for spec in specs
         ],
@@ -80,6 +80,7 @@ class TestParamChangesAreDetected:
             ({"intro": "new intro"}, "hierarchical_aggregation"),
             ({"is_pubcom": True}, "hierarchical_aggregation"),
             ({"enable_source_link": True}, "hierarchical_aggregation"),
+            ({"enable_original_comments": True}, "hierarchical_aggregation"),
         ],
     )
     def test_hierarchical_param_change_reruns_step(self, tmp_path, override, expected_step):
@@ -180,6 +181,88 @@ class TestParamChangesAreDetected:
         job = status["completed_jobs"][0]
         assert job["global_params"]["input"] == "demo"
         assert job["global_params"]["question"] == "Test?"
+        assert job["global_params"]["opinion_classification.enabled"] is False
+
+
+OPT_IN_STEPS = ["opinion_classification", "opinion_stance", "opinion_novelty"]
+
+
+class TestOptInStepToggles:
+    """Turning an opt-in step off (or back on) must re-run hierarchical_aggregation, which merges its output."""
+
+    @pytest.mark.parametrize("step", OPT_IN_STEPS)
+    def test_disabling_reruns_aggregation(self, tmp_path, step):
+        specs = load_specs(HIERARCHICAL_SPECS)
+        enabled = _initialized_config(tmp_path, **{step: {"enabled": True}})
+        previous = _completed_status(enabled, specs)
+        _touch_artifacts(tmp_path, enabled, specs)
+
+        disabled = _initialized_config(tmp_path, **{step: {"enabled": False}})
+        plan = _plan_with_previous(tmp_path, disabled, previous, specs)
+        assert plan[step]["run"] is False
+        assert plan["hierarchical_aggregation"]["run"] is True
+        assert f"{step}.enabled" in plan["hierarchical_aggregation"]["reason"]
+        assert plan["hierarchical_clustering"]["run"] is False
+
+    @pytest.mark.parametrize("step", OPT_IN_STEPS)
+    def test_re_enabling_reruns_aggregation(self, tmp_path, step):
+        """The opt-in step keeps its old output and old record (enabled), so it may be skipped itself."""
+        specs = load_specs(HIERARCHICAL_SPECS)
+        enabled = _initialized_config(tmp_path, **{step: {"enabled": True}})
+        disabled = _initialized_config(tmp_path, **{step: {"enabled": False}})
+        previous = _completed_status(disabled, specs)
+        for job in previous["completed_jobs"]:
+            if job["step"] == step:
+                job["params"] = dict(enabled[step])
+        _touch_artifacts(tmp_path, enabled, specs)
+
+        plan = _plan_with_previous(tmp_path, enabled, previous, specs)
+        assert plan[step]["run"] is False
+        assert plan["hierarchical_aggregation"]["run"] is True
+
+    @pytest.mark.parametrize("step", OPT_IN_STEPS)
+    def test_unchanged_opt_in_step_keeps_skipping(self, tmp_path, step):
+        specs = load_specs(HIERARCHICAL_SPECS)
+        enabled = _initialized_config(tmp_path, **{step: {"enabled": True}})
+        previous = _completed_status(enabled, specs)
+        _touch_artifacts(tmp_path, enabled, specs)
+
+        plan = _plan_with_previous(tmp_path, enabled, previous, specs)
+        assert all(not p["run"] for p in plan.values())
+
+    def test_record_without_the_flags_regenerates_aggregation_once(self, tmp_path):
+        """Records written before the flags were tracked: the value used back then is unknown."""
+        specs = load_specs(HIERARCHICAL_SPECS)
+        config = _initialized_config(tmp_path)
+        previous = _completed_status(config, specs)
+        for job in previous["completed_jobs"]:
+            for step in OPT_IN_STEPS:
+                del job["global_params"][f"{step}.enabled"]
+        _touch_artifacts(tmp_path, config, specs)
+
+        plan = _plan_with_previous(tmp_path, config, previous, specs)
+        assert plan["hierarchical_aggregation"]["run"] is True
+        downstream = {"hierarchical_aggregation", "hierarchical_visualization"}
+        assert all(not p["run"] for step, p in plan.items() if step not in downstream)
+
+    @pytest.mark.parametrize("legacy_step_used", [True, False])
+    def test_aggregation_without_global_params_checks_opt_in_history(self, tmp_path, legacy_step_used):
+        specs = load_specs(HIERARCHICAL_SPECS)
+        config = _initialized_config(tmp_path)
+        previous = _completed_status(config, specs)
+        aggregation = next(job for job in previous["completed_jobs"] if job["step"] == "hierarchical_aggregation")
+        aggregation.pop("global_params")
+        previous["completed_jobs"] = [job for job in previous["completed_jobs"] if job["step"] not in OPT_IN_STEPS]
+        if legacy_step_used:
+            # This record predates global snapshots, and may already have been stale during aggregation.
+            previous["previously_completed_jobs"].append(
+                {"step": "opinion_classification", "params": {"enabled": True}, "completed": aggregation["completed"]}
+            )
+        _touch_artifacts(tmp_path, config, specs)
+
+        plan = _plan_with_previous(tmp_path, config, previous, specs)
+
+        assert plan["hierarchical_aggregation"]["run"] is legacy_step_used
 
 
 class TestStaleDownstreamAfterFailure:
@@ -555,3 +638,158 @@ class TestReuseFromInterruptedSource:
         seeded = new_config["previous"]["completed_jobs"]
         seeded_clustering = next(job for job in seeded if job["step"] == "hierarchical_clustering")
         assert seeded_clustering["params"]["cluster_nums"] == [3, 6]
+
+
+class TestSpecsOrder:
+    """decide_what_to_run hands a re-run down only to later steps, so specs must list dependencies first."""
+
+    @pytest.mark.parametrize("specs_path", [HIERARCHICAL_SPECS, LLM_GROUPING_SPECS])
+    def test_builtin_specs_are_in_dependency_order(self, specs_path):
+        load_specs(specs_path)
+
+    def test_step_listed_before_its_dependency_is_rejected(self, tmp_path):
+        path = tmp_path / "specs.json"
+        path.write_text(
+            json.dumps(
+                [
+                    {"step": "b", "filename": "b.txt", "dependencies": {"steps": ["a"], "params": []}},
+                    {"step": "a", "filename": "a.txt", "dependencies": {"steps": [], "params": []}},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="'b' depends on 'a', which must be listed before it"):
+            load_specs(path)
+
+    def test_step_listed_twice_is_rejected(self, tmp_path):
+        path = tmp_path / "specs.json"
+        path.write_text(
+            json.dumps([{"step": "a", "filename": "a.txt", "dependencies": {"steps": [], "params": []}}] * 2),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="listed more than once"):
+            load_specs(path)
+
+
+class TestRerunDecisionContracts:
+    """再実行の判定で、管理画面・CLI が頼っている振る舞いを固定する。"""
+
+    def _specs(self):
+        return load_specs(HIERARCHICAL_SPECS)
+
+    def _ran_specs(self, config, specs):
+        # 既定の config では意見分類などの任意工程は無効なので、前回の記録にも出てこない
+        from analysis_core.core.orchestration import _disabled_reason
+
+        return [spec for spec in specs if not _disabled_reason(spec["step"], config)]
+
+    def test_only_aggregation_reruns_it_when_nothing_changed(self, tmp_path):
+        """管理画面はラベル編集の後、--only hierarchical_aggregation で集約だけをやり直す。"""
+        specs = self._specs()
+        config = _initialized_config(tmp_path)
+        _touch_artifacts(tmp_path, config, specs)
+        previous = _completed_status(config, specs)
+        plan = _plan_with_previous(tmp_path, {**config, "only": "hierarchical_aggregation"}, previous, specs)
+        assert [step for step, p in plan.items() if p["run"]] == ["hierarchical_aggregation"]
+        assert plan["hierarchical_aggregation"]["reason"] == "forced this step with -o"
+
+    def test_force_reruns_every_enabled_step(self, tmp_path):
+        specs = self._specs()
+        config = _initialized_config(tmp_path)
+        _touch_artifacts(tmp_path, config, specs)
+        previous = _completed_status(config, specs)
+        plan = _plan_with_previous(tmp_path, {**config, "force": True}, previous, specs)
+        enabled = [spec["step"] for spec in self._ran_specs(config, specs)]
+        assert [step for step, p in plan.items() if p["run"]] == enabled
+
+    def test_model_change_reruns_llm_step(self, tmp_path):
+        specs = self._specs()
+        config = _initialized_config(tmp_path)
+        _touch_artifacts(tmp_path, config, specs)
+        previous = _completed_status(config, specs)
+        changed = {**config, "extraction": {**config["extraction"], "model": "another-model"}}
+        plan = _plan_with_previous(tmp_path, changed, previous, specs)
+        assert plan["extraction"]["run"]
+        assert "model" in plan["extraction"]["reason"]
+
+    def test_rerun_with_default_config_skips_everything(self, tmp_path):
+        """任意工程を一度も実行していないレポートでも、変更なしの再実行は落ちずに全部飛ばす。"""
+        specs = self._specs()
+        config = _initialized_config(tmp_path)
+        ran = self._ran_specs(config, specs)
+        _touch_artifacts(tmp_path, config, ran)
+        previous = _completed_status(config, ran)
+        plan = _plan_with_previous(tmp_path, config, previous, specs)
+        assert [step for step, p in plan.items() if p["run"]] == []
+
+
+class TestReuseFromCarriesRecords:
+    """--reuse-from で流用した記録が、前回の入力・完了時刻を引き継ぐ。"""
+
+    def _source(self, tmp_path, completed_overrides=None):
+        specs = load_specs(HIERARCHICAL_SPECS)
+        source_config = _initialized_config(tmp_path)  # outputs/job に流用元を作る
+        _touch_artifacts(tmp_path, source_config, specs)
+        status = _completed_status(source_config, specs)
+        for job in status["completed_jobs"]:
+            job["completed"] = (completed_overrides or {}).get(job["step"], job["completed"])
+        out = tmp_path / "outputs" / source_config["output_dir"]
+        (out / "hierarchical_status.json").write_text(json.dumps(status), encoding="utf-8")
+        return source_config
+
+    def _plan_reusing(self, tmp_path, source_config, **job_fields):
+        config_path = tmp_path / "reuser.json"
+        base = {"input": source_config["input"], "question": source_config["question"], "provider": "local"}
+        config_path.write_text(json.dumps({**base, **job_fields}), encoding="utf-8")
+        config = initialization(
+            config_path=config_path,
+            skip_interaction=True,
+            persist_status=False,
+            output_base_dir=tmp_path / "outputs",
+            input_base_dir=tmp_path / "inputs",
+            reuse_from=source_config["output_dir"],
+        )
+        return {p["step"]: p for p in config["plan"]}
+
+    def test_different_input_reruns_extraction(self, tmp_path):
+        source_config = self._source(tmp_path)
+        plan = self._plan_reusing(tmp_path, source_config, input="other_comments")
+        assert plan["extraction"]["run"]
+        assert "input" in plan["extraction"]["reason"]
+
+    def test_upstream_newer_than_downstream_in_source_reruns_downstream(self, tmp_path):
+        """流用元が途中で止まり、埋め込みだけ新しい場合は、クラスタリングから作り直す。"""
+        source_config = self._source(tmp_path, {"embedding": "2026-01-02T00:00:00"})
+        plan = self._plan_reusing(tmp_path, source_config)
+        assert not plan["embedding"]["run"]
+        assert plan["hierarchical_clustering"]["run"]
+
+
+class TestCarriedOverTokenUsageWithoutSplit:
+    """工程ごとの input / output の内訳が無い古い status（v4.2.0 より前）からの引き継ぎ。"""
+
+    def test_splits_kept_steps_by_previous_ratio(self):
+        from analysis_core.core.orchestration import carried_over_token_usage
+
+        previous = {
+            "total_token_usage": 400,
+            "token_usage_input": 300,
+            "token_usage_output": 100,
+            "completed_jobs": [
+                {"step": "extraction", "token_usage": 100},
+                {"step": "hierarchical_initial_labelling", "token_usage": 100},
+                {"step": "hierarchical_merge_labelling", "token_usage": 100},
+                {"step": "hierarchical_overview", "token_usage": 100},
+            ],
+        }
+        plan = [
+            {"step": "extraction", "run": False},
+            {"step": "hierarchical_initial_labelling", "run": False},
+            {"step": "hierarchical_merge_labelling", "run": False},
+            {"step": "hierarchical_overview", "run": True},
+        ]
+        assert carried_over_token_usage(previous, plan) == {
+            "total_token_usage": 300,
+            "token_usage_input": 225,
+            "token_usage_output": 75,
+        }

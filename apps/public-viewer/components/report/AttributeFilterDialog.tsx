@@ -1,5 +1,6 @@
 import { Checkbox } from "@/components/ui/checkbox";
 import { DialogBody, DialogContent, DialogFooter, DialogRoot } from "@/components/ui/dialog";
+import { useMessages } from "@/lib/i18n/LanguageContext";
 import { Box, Button, Flex, Heading, Input, Text, Wrap, WrapItem } from "@chakra-ui/react";
 import React, { useCallback, useState } from "react";
 import { FixedSizeList as List } from "react-window";
@@ -15,6 +16,46 @@ type ListItemData = {
 };
 
 type NumericRange = [number, number];
+/** 入力中の数値範囲。途中の値（空欄・"-" など）も保てるよう文字列で持つ */
+type NumericRangeInput = [string, string];
+
+/** 数値属性ごとの全範囲（属性メタデータの最小・最大値） */
+function defaultNumericRanges(attributes: AttributeMeta[]): NumericRangeFilters {
+  return Object.fromEntries(
+    attributes
+      .filter((a) => a.type === "numeric" && a.numericRange)
+      .map((a) => [a.name, a.numericRange as NumericRange]),
+  );
+}
+
+function toRangeInputs(ranges: NumericRangeFilters): Record<string, NumericRangeInput> {
+  return Object.fromEntries(Object.entries(ranges).map(([name, [min, max]]) => [name, [String(min), String(max)]]));
+}
+
+/**
+ * 入力中の文字列を、適用する数値範囲に変換する。
+ * 空欄や数値として読めない端は属性の全範囲の端とし、最小値が最大値より大きければ入れ替える。
+ */
+export function parseNumericRangeInputs(
+  inputs: Record<string, NumericRangeInput>,
+  attributes: AttributeMeta[],
+): NumericRangeFilters {
+  const defaults = defaultNumericRanges(attributes);
+  const parse = (text: string, fallback: number) => {
+    const trimmed = text.trim();
+    if (trimmed === "") return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const result: NumericRangeFilters = {};
+  for (const [name, [minText, maxText]] of Object.entries(inputs)) {
+    const [defaultMin, defaultMax] = defaults[name] ?? [Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY];
+    const min = parse(minText, defaultMin);
+    const max = parse(maxText, defaultMax);
+    result[name] = min <= max ? [min, max] : [max, min];
+  }
+  return result;
+}
 
 type AttributeFilterDialogProps = {
   attributes: AttributeMeta[];
@@ -47,6 +88,7 @@ const ValueCheckbox = React.memo(function ValueCheckbox({
   count: number;
   onChange: (attr: string, value: string) => void;
 }) {
+  const messages = useMessages();
   return (
     <Box
       p={1}
@@ -59,7 +101,7 @@ const ValueCheckbox = React.memo(function ValueCheckbox({
       onClick={() => onChange(attrName, value)}
     >
       <Checkbox checked={checked} onChange={() => onChange(attrName, value)}>
-        {value || "(空)"}
+        {value || messages.empty}
       </Checkbox>
       <Text as="span" fontSize="xs" ml={1} color="gray.500">
         {count}
@@ -78,16 +120,13 @@ export function AttributeFilterDialog({
   initialIncludeEmptyValues = {},
   initialTextSearch = "",
 }: AttributeFilterDialogProps) {
+  const messages = useMessages();
   // --- 編集用一時状態 ---
   const [editCategoricalFilters, setEditCategoricalFilters] = useState<AttributeFilters>(initialFilters);
-  const [editNumericRanges, setEditNumericRanges] = useState<NumericRangeFilters>(
-    Object.keys(initialNumericRanges).length > 0
-      ? initialNumericRanges
-      : Object.fromEntries(
-          attributes
-            .filter((a) => a.type === "numeric" && a.numericRange)
-            .map((a) => [a.name, a.numericRange as NumericRange]),
-        ),
+  // 入力中は文字列のまま保持し、数値への変換・入れ替えは適用時に行う
+  // （入力のたびに丸めると、1 文字目で最小値・最大値に置き換わり桁が崩れる）
+  const [editRangeInputs, setEditRangeInputs] = useState<Record<string, NumericRangeInput>>(() =>
+    toRangeInputs({ ...defaultNumericRanges(attributes), ...initialNumericRanges }),
   );
   const [editEnabledRanges, setEditEnabledRanges] = useState<Record<string, boolean>>(initialEnabledRanges);
   const [editIncludeEmptyValues, setEditIncludeEmptyValues] =
@@ -107,16 +146,13 @@ export function AttributeFilterDialog({
     });
   }, []);
 
-  const handleRangeChange = useCallback(
-    (attr: string, idx: 0 | 1, value: number) => {
-      setEditNumericRanges((prev) => {
-        const [min, max] = prev[attr] ?? attributes.find((a) => a.name === attr)?.numericRange ?? [0, 0];
-        const next: NumericRange = idx === 0 ? [Math.min(value, max), max] : [min, Math.max(value, min)];
-        return { ...prev, [attr]: next };
-      });
-    },
-    [attributes],
-  );
+  const handleRangeChange = useCallback((attr: string, idx: 0 | 1, value: string) => {
+    setEditRangeInputs((prev) => {
+      const next: NumericRangeInput = [...(prev[attr] ?? ["", ""])];
+      next[idx] = value;
+      return { ...prev, [attr]: next };
+    });
+  }, []);
 
   const toggleRangeFilter = useCallback((attr: string) => {
     setEditEnabledRanges((prev) => ({ ...prev, [attr]: !prev[attr] }));
@@ -128,13 +164,7 @@ export function AttributeFilterDialog({
 
   const handleClearFilters = useCallback(() => {
     setEditCategoricalFilters({});
-    setEditNumericRanges(
-      Object.fromEntries(
-        attributes
-          .filter((a) => a.type === "numeric" && a.numericRange)
-          .map((a) => [a.name, a.numericRange as NumericRange]),
-      ),
-    );
+    setEditRangeInputs(toRangeInputs(defaultNumericRanges(attributes)));
     setEditEnabledRanges({});
     setEditIncludeEmptyValues({});
     setEditTextSearch("");
@@ -144,7 +174,7 @@ export function AttributeFilterDialog({
   const onApply = useCallback(() => {
     onApplyFilters(
       editCategoricalFilters,
-      editNumericRanges,
+      parseNumericRangeInputs(editRangeInputs, attributes),
       editIncludeEmptyValues,
       editEnabledRanges,
       editTextSearch,
@@ -152,7 +182,8 @@ export function AttributeFilterDialog({
     onClose();
   }, [
     editCategoricalFilters,
-    editNumericRanges,
+    editRangeInputs,
+    attributes,
     editIncludeEmptyValues,
     editEnabledRanges,
     editTextSearch,
@@ -167,18 +198,18 @@ export function AttributeFilterDialog({
         <DialogBody>
           <Box mb={6} mt={4}>
             <Heading as="h3" size="md" mb={2}>
-              フィルタ
+              {messages.filter}
             </Heading>
             <Text fontSize="sm" mb={5} color="gray.600">
-              表示する意見グループを絞り込みます。フィルタ間はAND結合され、フィルタ内の条件はOR結合されます。
+              {messages.filterDescription}
             </Text>
 
             <Box mb={6} borderWidth={1} borderRadius="md" p={3}>
               <Heading as="h4" size="sm" mb={2}>
-                テキスト検索
+                {messages.textSearch}
               </Heading>
               <Input
-                placeholder="検索したいテキストを入力してください。入力されたテキストが含まれる意見のみ表示されます。"
+                placeholder={messages.textSearchPlaceholder}
                 value={editTextSearch}
                 onChange={(e) => setEditTextSearch(e.target.value)}
                 mb={2}
@@ -186,7 +217,7 @@ export function AttributeFilterDialog({
             </Box>
             {attributes.length === 0 ? (
               <Text fontSize="sm" color="gray.500">
-                利用できる属性情報がありません。CSVファイルをアップロードする際に、属性列を選択してください。
+                {messages.noAttributes}
               </Text>
             ) : (
               attributes.map((attr) => {
@@ -202,7 +233,7 @@ export function AttributeFilterDialog({
                           checked={!!editEnabledRanges[attr.name]}
                           onChange={() => toggleRangeFilter(attr.name)}
                         >
-                          フィルター有効化
+                          {messages.enableRange}
                         </Checkbox>
                       )}
                     </Flex>
@@ -215,15 +246,15 @@ export function AttributeFilterDialog({
                             disabled={!editEnabledRanges[attr.name]}
                             mr={4}
                           >
-                            空の値を含める
+                            {messages.includeEmpty}
                           </Checkbox>
                           <Text fontSize="xs" width="60px" textAlign="right" mr={2}>
-                            最小: {attr.numericRange?.[0] ?? "-"}
+                            {messages.min}: {attr.numericRange?.[0] ?? "-"}
                           </Text>
                           <Input
                             type="number"
-                            value={editNumericRanges[attr.name]?.[0] ?? ""}
-                            onChange={(e) => handleRangeChange(attr.name, 0, Number(e.target.value))}
+                            value={editRangeInputs[attr.name]?.[0] ?? ""}
+                            onChange={(e) => handleRangeChange(attr.name, 0, e.target.value)}
                             size="sm"
                             width="100px"
                             disabled={!editEnabledRanges[attr.name]}
@@ -231,14 +262,14 @@ export function AttributeFilterDialog({
                           <Text mx={2}>～</Text>
                           <Input
                             type="number"
-                            value={editNumericRanges[attr.name]?.[1] ?? ""}
-                            onChange={(e) => handleRangeChange(attr.name, 1, Number(e.target.value))}
+                            value={editRangeInputs[attr.name]?.[1] ?? ""}
+                            onChange={(e) => handleRangeChange(attr.name, 1, e.target.value)}
                             size="sm"
                             width="100px"
                             disabled={!editEnabledRanges[attr.name]}
                           />
                           <Text fontSize="xs" width="60px" textAlign="left" ml={2}>
-                            最大: {attr.numericRange?.[1] ?? "-"}
+                            {messages.max}: {attr.numericRange?.[1] ?? "-"}
                           </Text>
                         </Flex>
                       </Box>
@@ -302,10 +333,10 @@ export function AttributeFilterDialog({
         </DialogBody>
         <DialogFooter justifyContent="space-between">
           <Button onClick={handleClearFilters} variant="outline" size="sm">
-            すべてクリア
+            {messages.clearAll}
           </Button>
           <Button onClick={onApply} colorScheme="blue">
-            設定を適用
+            {messages.apply}
           </Button>
         </DialogFooter>
       </DialogContent>

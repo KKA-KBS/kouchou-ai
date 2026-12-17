@@ -1,12 +1,21 @@
 import json
 import os
+import shutil
+import tempfile
+import threading
 from pathlib import Path
 
 from src.config import settings
+from src.schemas.report import ReportStatus
 from src.services.storage import get_storage_service
+from src.tenant import current_tenant
 from src.utils.logger import setup_logger
 
 logger = setup_logger()
+
+# このプロセスで S3 から復元済みの (テナント, slug)。タスクのディスクはプロセスと一緒に消えるので、メモリで持てば足りる。
+_restored_reports: set[tuple[str, str]] = set()
+_restore_lock = threading.Lock()
 
 
 class ReportSyncService:
@@ -22,27 +31,99 @@ class ReportSyncService:
         "hierarchical_initial_labels.csv",
         "hierarchical_merge_labels.csv",
         "hierarchical_result.json",
+        "public_result.json",
         "args.csv",
         "hierarchical_clusters.csv",
         "relations.csv",
         "hierarchical_overview.txt",
     )
+    # 起動時（initialize_from_storage）に全レポート分を取得するファイル。
+    # CSV ダウンロード（final_result_with_comments.csv）、クラスタラベルの編集（hierarchical_merge_labels.csv）、
+    # 編集後の再集計（args.csv / relations.csv / hierarchical_clusters.csv / hierarchical_overview.txt）は
+    # ローカルのファイルを前提にし、その場では取得しないので、ここに含める。
+    # embeddings.pkl と hierarchical_initial_labels.csv は複製（再利用）でしか使わず、複製時に
+    # report_duplicate._ensure_source_artifacts が足りない分を取得するので、起動時には取らない。
+    # 生成後のローカル掃除（_cleanup_report_files）は従来どおり PRESERVED_REPORT_FILES を残す。
+    STARTUP_REPORT_FILES = tuple(
+        name for name in PRESERVED_REPORT_FILES if name not in ("embeddings.pkl", "hierarchical_initial_labels.csv")
+    )
     # ``report.html`` is intentionally excluded. The Web product uses
     # ``hierarchical_result.json`` as the canonical stored/distributed artifact
     # and renders it in public-viewer; the self-contained HTML report is for
     # CLI-side local inspection only.
+    # ``public_result.json`` is the whitelisted public view of the result
+    # (docs/development/public-result.md) and is kept next to it.
 
     def __init__(self):
         self.storage_service = get_storage_service()
 
-    def sync_status_file_to_storage(self) -> None:
-        """ステータスファイルをストレージにアップロードする"""
-        if not self.LOCAL_STATUS_FILE_PATH.exists():
-            logger.warning(f"Status file does not exist: {self.LOCAL_STATUS_FILE_PATH}")
-            return
+    def sync_status_file_to_storage(self, local_path: Path | None = None) -> bool:
+        """ステータスファイルをストレージにアップロードする
+
+        Returns:
+            bool: アップロードに成功した場合はTrue
+        """
+        local_path = local_path or self.LOCAL_STATUS_FILE_PATH
+        if not local_path.exists():
+            logger.warning(f"Status file does not exist: {local_path}")
+            return False
 
         remote_status_file_path = f"{self.REMOTE_STATUS_FILE_PREFIX}/report_status.json"
-        self.storage_service.upload_file(str(self.LOCAL_STATUS_FILE_PATH), remote_status_file_path)
+        return bool(self.storage_service.upload_file(str(local_path), remote_status_file_path))
+
+    def sync_report_file_to_storage(self, slug: str, filename: str) -> bool:
+        """レポートディレクトリ内の単一ファイル（例: visualization_config.json）をストレージにアップロードする
+
+        Returns:
+            bool: アップロードに成功した場合はTrue
+        """
+        local_file_path = settings.REPORT_DIR / slug / filename
+        if not local_file_path.exists():
+            logger.warning(f"レポートファイルが存在しません: {local_file_path}")
+            return False
+
+        remote_file_path = f"{self.REMOTE_REPORT_DIR_PREFIX}/{slug}/{filename}"
+        return bool(self.storage_service.upload_file(str(local_file_path), remote_file_path))
+
+    def ensure_local_report_files(self, slug: str) -> None:
+        """ストレージにある成果物・設定・入力のうち、手元に無いものだけを取ってくる
+
+        タスクを入れ替えるとローカルのディスクは空になる。起動時の復元はテナントが空のため
+        テナントのプレフィックスを読めないので、管理画面の操作の前にここで補う。
+        ローカルにあるファイルは、まだストレージに上がっていない編集を含みうるので上書きしない。
+        テナントが空のときは他テナントを探さない。
+        """
+        tenant = current_tenant()
+        if not tenant:
+            return
+        with _restore_lock:
+            if (tenant, slug) in _restored_reports:
+                return
+
+            report_dir = settings.REPORT_DIR / slug
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                if self._download_directory_from_storage(
+                    f"{self.REMOTE_REPORT_DIR_PREFIX}/{slug}", tmp_dir, self.PRESERVED_REPORT_FILES, "レポートファイル"
+                ):
+                    for downloaded in tmp_dir.rglob("*"):
+                        if not downloaded.is_file():
+                            continue
+                        destination = report_dir / downloaded.relative_to(tmp_dir)
+                        if destination.exists():
+                            continue
+                        destination.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(downloaded), destination)
+
+            config_path = settings.CONFIG_DIR / f"{slug}.json"
+            if not config_path.exists():
+                config_path.parent.mkdir(parents=True, exist_ok=True)
+                self.storage_service.download_file(f"{self.REMOTE_CONFIG_DIR_PREFIX}/{slug}.json", str(config_path))
+
+            if not (settings.INPUT_DIR / f"{slug}.csv").exists():
+                self.download_input_file(slug)
+
+            _restored_reports.add((tenant, slug))
 
     def _cleanup_report_files(self, report_dir: Path) -> bool:
         """レポートディレクトリから保持すべきファイル以外を削除する
@@ -165,7 +246,12 @@ class ReportSyncService:
             return False
 
     def _download_directory_from_storage(
-        self, remote_dir_prefix: str, local_dir: Path, target_suffixes: tuple[str, ...], file_type_name: str
+        self,
+        remote_dir_prefix: str,
+        local_dir: Path,
+        target_suffixes: tuple[str, ...],
+        file_type_name: str,
+        exclude_subdirs: tuple[str, ...] | None = None,
     ) -> bool:
         """ストレージからディレクトリをダウンロードする汎用関数
 
@@ -174,15 +260,18 @@ class ReportSyncService:
             local_dir: ローカルディレクトリのパス
             target_suffixes: ダウンロード対象のファイル拡張子のタプル
             file_type_name: ログメッセージで使用するファイルタイプ名
+            exclude_subdirs: プレフィックス直下で取得しないディレクトリ名（None なら指定しない）
 
         Returns:
             bool: ダウンロードに成功した場合はTrue、失敗した場合はFalse
         """
+        kwargs = {} if exclude_subdirs is None else {"exclude_subdirs": exclude_subdirs}
         try:
             return self.storage_service.download_directory(
                 remote_dir_prefix,
                 str(local_dir),
                 target_suffixes=target_suffixes,
+                **kwargs,
             )
         except FileNotFoundError:
             logger.warning(f"ストレージに{file_type_name}が存在しません: {remote_dir_prefix}")
@@ -191,14 +280,43 @@ class ReportSyncService:
             logger.error(f"{file_type_name}のダウンロードに失敗しました: {e}")
             return False
 
+    def _deleted_report_slugs(self) -> tuple[str, ...]:
+        """ローカルのステータスファイルから、論理削除（status=deleted）済みのレポートの slug を返す
+
+        ステータスファイルが無い・読めない場合は空タプルを返す（何も除外しない）。
+        """
+        try:
+            with open(self.LOCAL_STATUS_FILE_PATH, encoding="utf-8") as f:
+                report_status = json.load(f)
+        except FileNotFoundError:
+            return ()
+        except Exception as e:
+            logger.warning(f"ステータスファイルを読めないため、削除済みレポートも取得します: {e}")
+            return ()
+        if not isinstance(report_status, dict):
+            return ()
+        # テナント付きのキー（"tenant:slug"）でも、記録の slug で除外する
+        return tuple(
+            entry.get("slug") or key
+            for key, entry in report_status.items()
+            if isinstance(entry, dict) and entry.get("status") == ReportStatus.DELETED.value
+        )
+
     def download_all_report_results_from_storage(self) -> bool:
-        """レポート結果ファイル（hierarchical_result.json）のみをストレージからダウンロードする
+        """起動時に、全レポートの成果物のうち STARTUP_REPORT_FILES に当たるものをストレージからダウンロードする
+
+        論理削除（status=deleted）済みのレポートは取得しない。ステータスファイルは先に
+        download_status_file_from_storage で用意しておく。
 
         Returns:
             bool: ダウンロードに成功した場合はTrue、失敗した場合はFalse
         """
         return self._download_directory_from_storage(
-            self.REMOTE_REPORT_DIR_PREFIX, settings.REPORT_DIR, self.PRESERVED_REPORT_FILES, "レポートファイル"
+            self.REMOTE_REPORT_DIR_PREFIX,
+            settings.REPORT_DIR,
+            self.STARTUP_REPORT_FILES,
+            "レポートファイル",
+            exclude_subdirs=self._deleted_report_slugs(),
         )
 
     def download_all_config_files_from_storage(self) -> bool:

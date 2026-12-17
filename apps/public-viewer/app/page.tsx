@@ -5,10 +5,13 @@ import { Reporter } from "@/components/reporter/Reporter";
 import type { Meta, Report } from "@/type";
 import type { Metadata } from "next";
 import { connection } from "next/server";
+import { publicApiHeaders } from "./apiHeaders";
+import { ensureTenantCookie } from "./tenantGate";
 import { getApiBaseUrl } from "./utils/api";
 import { isStaticExportBuild, isStaticShellBuild } from "./utils/static-build";
 
-export const revalidate = 300;
+// テナントのクッキーを読む。revalidate を付けると DYNAMIC_SERVER_USAGE になる。
+export const dynamic = "force-dynamic";
 
 export async function generateMetadata(): Promise<Metadata> {
   if (!isStaticExportBuild()) {
@@ -28,7 +31,7 @@ export async function generateMetadata(): Promise<Metadata> {
     const { getMetadataBase } = await import("@/app/utils/image-src");
 
     const metadata: Metadata = {
-      title: `${meta.reporter}のレポート一覧 - 広聴AI`,
+      title: meta.reporter ? `${meta.reporter}のレポート一覧 - 広聴AI` : "レポート一覧 - 広聴AI",
       description: meta.message || "",
       openGraph: {
         // metadataBase がベースパスを含むので、ここではベースパスを付けない
@@ -54,6 +57,7 @@ export async function generateMetadata(): Promise<Metadata> {
 export default async function Page() {
   if (!isStaticExportBuild()) {
     await connection();
+    await ensureTenantCookie("/");
   }
 
   // shell ビルドではレポート一覧を実行時に同梱 JSON から読む。
@@ -65,10 +69,14 @@ export default async function Page() {
     const metaResponse = await fetch(`${getApiBaseUrl()}/meta/metadata.json`);
     const reportsResponse = await fetch(`${getApiBaseUrl()}/reports`, {
       headers: {
-        "x-api-key": process.env.NEXT_PUBLIC_PUBLIC_API_KEY || "",
+        ...(await publicApiHeaders()),
         "Content-Type": "application/json",
       },
     });
+    // ログインしていないリクエストなどで API が拒否したときは、一覧の代わりにエラーを出す
+    if (!reportsResponse.ok) {
+      throw new Error(`レポート一覧の取得に失敗しました (HTTP ${reportsResponse.status})`);
+    }
     const meta: Meta = await metaResponse.json();
     let reports: Report[] = await reportsResponse.json();
 

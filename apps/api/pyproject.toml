@@ -22,6 +22,7 @@ dependencies = [
     "azure-storage-blob>=12.25.0",
     "azure-core>=1.32.0",
     "azure-identity>=1.21.0",
+    "boto3>=1.35.0",
     "tenacity>=9.1.2",
 ]
 
@@ -29,15 +30,6 @@ dependencies = [
 # The LLM service can be imported directly if analysis-core is installed.
 # For local dev: pip install -e ../../packages/analysis-core
 # In Docker: analysis-core is installed in the same image.
-
-# Optional dependencies for plugins
-[project.optional-dependencies]
-youtube = [
-    "google-api-python-client>=2.150.0",
-]
-all-plugins = [
-    "google-api-python-client>=2.150.0",
-]
 
 [build-system]
 requires = ["hatchling"]

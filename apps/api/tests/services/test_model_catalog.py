@@ -1,3 +1,4 @@
+from datetime import date
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -7,11 +8,41 @@ from src.services.llm_pricing import LLMPricing
 from src.services.model_catalog import CATALOG, enrich_models, models_for_provider, price_for_model
 
 
-def test_requested_models_are_selectable_but_unverified():
-    for provider, ids in (
-        ("openai", ["gpt-5.6-terra", "gpt-5.6-luna"]),
-        ("gemini", ["gemini-3.8-flash", "gemini-3.5-flash-lite"]),
-    ):
+def _fixed_today(year, month, day):
+    class FixedDate(date):
+        @classmethod
+        def today(cls):
+            return cls(year, month, day)
+
+    return FixedDate
+
+
+def test_verified_openai_models_are_selectable_with_evidence(client):
+    from src.routers.admin_report import verify_admin_api_key
+
+    client.app.dependency_overrides[verify_admin_api_key] = lambda: "test"
+    try:
+        response = client.get("/admin/models?provider=openai")
+        assert response.status_code == 200
+        rows = {row["value"]: row for row in response.json()}
+        for model in ("gpt-4o-mini", "gpt-4o", "gpt-5.6-terra", "gpt-5.6-luna"):
+            assert rows[model]["verified"] is True
+            assert rows[model]["available"] is True
+            assert rows[model]["deprecated"] is False
+            assert rows[model]["verification_source"] == (
+                "https://github.com/digitaldemocracy2030/kouchou-ai/issues/912#issuecomment-6381103311"
+            )
+        assert rows["o3-mini"]["available"] is False
+        assert rows["o3-mini"]["deprecated"] is True
+        assert rows["o3-mini"]["verified"] is False
+    finally:
+        client.app.dependency_overrides.pop(verify_admin_api_key, None)
+
+
+def test_requested_gemini_models_are_selectable_but_unverified(monkeypatch):
+    # 単価には適用期限 (valid_until) があるので、単価を確認した日に固定して実行日に依存させない
+    monkeypatch.setattr("src.services.model_catalog.date", _fixed_today(2026, 9, 8))
+    for provider, ids in (("gemini", ["gemini-3.8-flash", "gemini-3.5-flash-lite"]),):
         for model in ids:
             row = next(r for r in models_for_provider(provider) if r["value"] == model)
             assert row["available"] is True
@@ -81,6 +112,27 @@ def test_normalized_price_and_unknown_are_distinct():
     assert LLMPricing.format_cost(None) == "料金不明"
 
 
+def test_gemini_2_5_flash_price_matches_checked_official_rate():
+    """gemini-2.5-flash は Gemini 1.5 Flash の旧単価（0.35 / 1.05）ではなく、確認済みの公式単価を使う。
+
+    公式の料金ページ（Standard・有料枠）: 入力 0.30（text/image/video）/ 出力 2.50（thinking を含む）USD/100万token。
+    """
+    price = price_for_model("gemini", "gemini-2.5-flash")
+    assert (price["input"], price["output"]) == (0.30, 2.50)
+    assert price["source"] == "https://ai.google.dev/gemini-api/docs/pricing"
+    assert price["checked_at"]
+    # 入出力 1M/1M なら 2.80 USD（旧単価では 1.40 と半分に出ていた）
+    assert LLMPricing.calculate_cost("gemini", "gemini-2.5-flash", 1_000_000, 1_000_000) == pytest.approx(2.80)
+
+
+def test_catalog_price_with_source_has_checked_date():
+    """出典を書いた単価には確認日も入れる（いつ時点の値かを辿れるようにする）"""
+    for row in CATALOG:
+        price = row.get("price")
+        if price and price.get("source"):
+            assert price.get("checked_at"), (row["provider"], row["value"])
+
+
 def test_azure_ignores_ui_model_for_pricing(monkeypatch):
     monkeypatch.setenv("AZURE_CHATCOMPLETION_MODEL_NAME", "custom-model")
     row = models_for_provider("azure")[0]
@@ -104,6 +156,27 @@ def test_expired_price_is_unknown(monkeypatch):
     assert LLMPricing.calculate_cost("test", "old", 1000, 1000) is None
 
 
+def test_model_stays_selectable_after_price_expires(monkeypatch):
+    monkeypatch.setattr(
+        "src.services.model_catalog.CATALOG",
+        [
+            {
+                "provider": "test",
+                "value": "priced",
+                "available": True,
+                "verified": False,
+                "price": {"input": 1, "output": 2, "source": "https://example.com", "valid_until": "2026-12-31"},
+            }
+        ],
+    )
+    monkeypatch.setattr("src.services.model_catalog.date", _fixed_today(2026, 12, 31))
+    assert models_for_provider("test")[0]["price"]["source"]
+    monkeypatch.setattr("src.services.model_catalog.date", _fixed_today(2027, 1, 1))
+    row = models_for_provider("test")[0]
+    assert row["available"] is True
+    assert row["price"] is None
+
+
 def test_api_delivers_verification_and_nullable_price(client):
     from src.routers.admin_report import verify_admin_api_key
 
@@ -112,7 +185,7 @@ def test_api_delivers_verification_and_nullable_price(client):
         response = client.get("/admin/models?provider=openai")
         assert response.status_code == 200
         row = next(r for r in response.json() if r["value"] == "gpt-5.6-terra")
-        assert row["verified"] is False
+        assert row["verified"] is True
         assert row["available"] is True
         assert row["price"]["input"] == 2
         assert client.get("/admin/llm-pricing").json()["azure"]["azure-server"] is None
@@ -156,6 +229,7 @@ async def test_local_models_use_pipeline_address_resolution(monkeypatch, address
     from src.services.llm_models import get_local_llm_models
 
     monkeypatch.setenv("LOCAL_LLM_API_KEY", "gateway-token")
+    monkeypatch.delenv("LOCAL_LLM_ALLOWED_BASE_URLS", raising=False)
     client = MagicMock()
     client.models.list.return_value = MagicMock(data=[MagicMock(id="llama3")])
     with patch("src.services.llm_models.OpenAI", return_value=client) as openai_cls:
@@ -163,3 +237,78 @@ async def test_local_models_use_pipeline_address_resolution(monkeypatch, address
 
     assert models == [{"value": "llama3", "label": "llama3"}]
     openai_cls.assert_called_once_with(base_url=expected_base_url, api_key="gateway-token")
+
+
+def test_bedrock_lists_haiku_first_and_server_embedding():
+    rows = models_for_provider("bedrock")
+    chat = [row for row in rows if row["kind"] == "chat"]
+    embedding = [row for row in rows if row["kind"] == "embedding"]
+    # 先頭が画面の既定になる
+    assert [(row["value"], row["label"]) for row in chat] == [
+        ("jp.anthropic.claude-haiku-5-5", "Claude Haiku 5.5"),
+        ("amazon.nova-lite-v1:0", "Amazon Nova Lite"),
+    ]
+    assert embedding[0]["selection_mode"] == "server"
+
+
+@pytest.mark.asyncio
+async def test_bedrock_catalog_does_not_list_gateway_aliases():
+    """LiteLLM に別名が残っていても、一覧はカタログの行だけ"""
+    models = await get_models_by_provider("bedrock", "http://elsewhere:4000")
+    assert {row["value"] for row in models} == {row["value"] for row in models_for_provider("bedrock")}
+
+
+@pytest.mark.parametrize(
+    ("address", "expected_api_key"),
+    [
+        # 許可した接続先と一致する時だけ鍵を付ける
+        ("https://gateway.example.com", "gateway-token"),
+        ("https://gateway.example.com/v1", "gateway-token"),
+        # 入力途中・打ち間違いのアドレスには付けない
+        ("https://gateway.example.co", "not-needed"),
+        ("https://gateway.example.com.evil.test", "not-needed"),
+        ("ollama:11434", "not-needed"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_local_models_send_key_only_to_allowed_base_urls(monkeypatch, address, expected_api_key):
+    """モデル一覧の自動取得は入力途中のアドレスでも走るので、LOCAL_LLM_API_KEY は許可した接続先にだけ送る"""
+    from unittest.mock import MagicMock
+
+    from src.services.llm_models import get_local_llm_models
+
+    monkeypatch.setenv("LOCAL_LLM_API_KEY", "gateway-token")
+    monkeypatch.setenv("LOCAL_LLM_ALLOWED_BASE_URLS", "https://gateway.example.com")
+    client = MagicMock()
+    client.models.list.return_value = MagicMock(data=[MagicMock(id="llama3")])
+    with patch("src.services.llm_models.OpenAI", return_value=client) as openai_cls:
+        await get_local_llm_models(address)
+
+    assert openai_cls.call_args.kwargs["api_key"] == expected_api_key
+
+
+@pytest.mark.asyncio
+async def test_openrouter_labels_use_model_name(monkeypatch):
+    """OpenRouter の /models は provider を返さない。name（「提供元: モデル名」）をそのままラベルにする"""
+    import httpx
+
+    from src.services.llm_models import get_openrouter_models
+
+    payload = {
+        "data": [
+            {"id": "anthropic/claude-3.5-haiku", "name": "Anthropic: Claude 3.5 Haiku", "top_provider": {}},
+            {"id": "example/no-name"},
+        ]
+    }
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "src.services.llm_models.httpx.AsyncClient", lambda **kwargs: real_client(transport=transport, **kwargs)
+    )
+
+    models = await get_openrouter_models()
+
+    assert models == [
+        {"value": "anthropic/claude-3.5-haiku", "label": "Anthropic: Claude 3.5 Haiku"},
+        {"value": "example/no-name", "label": "example/no-name"},
+    ]

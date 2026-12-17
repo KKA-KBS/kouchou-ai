@@ -53,8 +53,9 @@ test.describe("Client Static - レポート詳細", () => {
     await backButton.click();
 
     // トップページに戻ることを確認
-    await page.waitForURL("**/");
-    expect(page.url()).toMatch(/\/$/);
+    // trailingSlash: true なので詳細ページの URL も "/" で終わる。末尾ではなくパス全体で判定する
+    await page.waitForURL((url) => url.pathname === "/");
+    expect(new URL(page.url()).pathname).toBe("/");
   });
 
   test("異常系 - 存在しないレポートで404エラーが表示される", async ({ page }) => {
@@ -95,13 +96,27 @@ test.describe("Client Static - レポート詳細のレスポンシブデザイ�
       if (viewport.width <= 600) {
         await expect(page.getByRole("radio", { name: "List View リスト" })).toBeChecked();
         await page.getByRole("button", { name: "展開する", exact: true }).first().click();
-        await page.getByRole("button", { name: "子要素を表示 (10件)", exact: true }).click();
+        await page.getByRole("button", { name: "子要素を表示 (10グループ)", exact: true }).click();
       }
 
       // クラスタ情報が表示される
       await expect(page.getByText(/生成AIと著作権に関する法的/).first()).toBeVisible();
     });
   }
+});
+
+test.describe("Client Static - OGP", () => {
+  test("og:image が出力に存在する画像を指す", async ({ page, request }) => {
+    await page.goto("/test-report-1");
+    const ogImage = await page.locator('meta[property="og:image"]').getAttribute("content");
+    expect(ogImage).toBeTruthy();
+
+    // e2e のビルドは NEXT_PUBLIC_SITE_URL を設定しないので、og:image のホストは公開先と一致しない。
+    // パスだけを取り出し、静的出力にそのファイルがあることを確かめる
+    const response = await request.get(new URL(ogImage as string, "http://localhost").pathname);
+    expect(response.status()).toBe(200);
+    expect(response.headers()["content-type"]).toContain("image/png");
+  });
 });
 
 test.describe("Client Static - パフォーマンス", () => {

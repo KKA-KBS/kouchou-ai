@@ -33,8 +33,10 @@ def create_llm_grouping_workflow(include_visualization: bool = True) -> Workflow
                 "group_count": "${config.llm_grouping.group_count}",
                 "discovery_sample_size": "${config.llm_grouping.discovery_sample_size}",
                 "assignment_batch_size": "${config.llm_grouping.assignment_batch_size}",
+                "use_all_arguments": "${config.llm_grouping.use_all_arguments}",
                 "discovery_prompt": "${config.llm_grouping.discovery_prompt}",
                 "assignment_prompt": "${config.llm_grouping.assignment_prompt}",
+                "workers": "${config.llm_grouping.workers}",
                 "model": "${config.llm_grouping.model}",
             },
         ),
@@ -63,7 +65,8 @@ def create_llm_grouping_workflow(include_visualization: bool = True) -> Workflow
                 id="visualization",
                 plugin="analysis.hierarchical_visualization",
                 depends_on=["aggregation"],
-                optional=True,
+                # --without-html のときは condition で飛ばす。HTML を出すと決めた実行で
+                # 書き出しに失敗したら、古い report.html が残るので成功扱いにしない
                 condition="${not config.without_html}",
                 config={},
             )

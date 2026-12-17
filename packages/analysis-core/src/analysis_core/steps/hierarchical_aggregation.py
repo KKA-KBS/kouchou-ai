@@ -3,13 +3,22 @@
 import json
 import os
 from collections import defaultdict
+from collections.abc import Collection
 from typing import Any, TypedDict
 
 import numpy as np
 import polars as pl
 
-from analysis_core.core.utils import read_input_csv
+from analysis_core.core.utils import atomic_output_path, read_input_csv
+from analysis_core.opinion_sources import CommentReferences, comment_source_fields
+from analysis_core.public_result import write_result_files
 from analysis_core.steps.extraction import filter_empty_comments
+from analysis_core.steps.hierarchical_translation import TRANSLATIONS_FILENAME, fresh_translations
+from analysis_core.steps.opinion_attributes import (
+    OPINION_SCORE_ATTRIBUTES,
+    configured_opinion_attributes,
+    validate_input_attribute_collisions,
+)
 
 
 def json_serialize_numpy(obj: Any) -> Any:
@@ -38,15 +47,36 @@ def json_serialize_numpy(obj: Any) -> Any:
         return obj
 
 
-class Argument(TypedDict):
+_NON_PUBLIC_CONFIG_KEYS = {"user_api_key", "error_stack_trace"}
+
+
+def _public_config(obj: Any) -> Any:
+    """hierarchical_result.json に書き出す config から非公開のキーを再帰的に除く。
+
+    hierarchical_result.json は公開 API・静的エクスポート・Blob 同期でそのまま配布されるため、
+    ユーザー入力の API キー、サーバー内部パス（`_` 始まりのランタイムキー）、
+    前回 status に含まれうるスタックトレースを残さない。
+    """
+    if isinstance(obj, dict):
+        return {
+            k: _public_config(v)
+            for k, v in obj.items()
+            if not (isinstance(k, str) and (k.startswith("_") or k in _NON_PUBLIC_CONFIG_KEYS))
+        }
+    # tuple も JSON では配列になるので、中の dict を同じく除く（書き出しは list で同じ形になる）
+    if isinstance(obj, (list, tuple)):
+        return [_public_config(item) for item in obj]
+    return obj
+
+
+class Argument(CommentReferences):
     arg_id: str
     argument: str
-    comment_id: str
     x: float
     y: float
     p: float
     cluster_ids: list[str]
-    attributes: dict[str, str] | None
+    attributes: dict[str, str | float] | None
     url: str | None
 
 
@@ -81,18 +111,22 @@ def hierarchical_aggregation(config) -> bool:
             "propertyMap": {},
             "translations": {},
             "overview": "",
-            "config": config,
+            "config": _public_config(config),
         }
+
+        comments = read_input_csv(f"{input_base_dir}/{config['input']}.csv")
+        validate_input_attribute_collisions(comments.columns, configured_opinion_attributes(config))
 
         arguments = pl.read_csv(f"{output_base_dir}/{config['output_dir']}/args.csv")
         arg_num = len(arguments)
         # comment-id は入力CSVの値そのもの（"001" など）なので、型推論で数値化させない
+        # 古い extraction は同じ回答の中で同じ文面が繰り返されると同じ行を重複して書いていた。
+        # そのまま join すると final_result_with_comments.csv の行が二重になるので、完全一致の行だけ落とす。
         relation_df = pl.read_csv(
             f"{output_base_dir}/{config['output_dir']}/relations.csv", schema_overrides={"comment-id": pl.Utf8}
-        )
-        comments = read_input_csv(f"{input_base_dir}/{config['input']}.csv")
-        clusters = pl.read_csv(f"{output_base_dir}/{config['output_dir']}/hierarchical_clusters.csv")
-        labels = pl.read_csv(f"{output_base_dir}/{config['output_dir']}/hierarchical_merge_labels.csv")
+        ).unique(maintain_order=True)
+        clusters = read_clusters(f"{output_base_dir}/{config['output_dir']}/hierarchical_clusters.csv")
+        labels = read_merge_labels(f"{output_base_dir}/{config['output_dir']}/hierarchical_merge_labels.csv")
 
         hidden_properties_map: dict[str, list[str]] = config["hierarchical_aggregation"]["hidden_properties"]
 
@@ -100,15 +134,29 @@ def hierarchical_aggregation(config) -> bool:
         # 無効化した後に前回の分類結果が残っていても混ぜない
         if config.get("opinion_classification", {}).get("enabled", False):
             _merge_opinion_classifications(
-                results["arguments"], f"{output_base_dir}/{config['output_dir']}/opinion_classifications.csv"
+                results["arguments"],
+                f"{output_base_dir}/{config['output_dir']}/opinion_classifications.csv",
+                comments.columns,
+            )
+        if config.get("opinion_stance", {}).get("enabled", False):
+            _merge_opinion_scores(
+                results["arguments"],
+                f"{output_base_dir}/{config['output_dir']}/opinion_stances.csv",
+                OPINION_SCORE_ATTRIBUTES["opinion_stance"],
+            )
+        if config.get("opinion_novelty", {}).get("enabled", False):
+            _merge_opinion_scores(
+                results["arguments"],
+                f"{output_base_dir}/{config['output_dir']}/opinion_novelty.csv",
+                OPINION_SCORE_ATTRIBUTES["opinion_novelty"],
             )
         results["clusters"] = _build_cluster_value(labels, arg_num)
 
-        # results["comments"] = _build_comments_value(
-        #     comments, arguments, hidden_properties_map
-        # )
+        # 元コメント本文は、レポート作成者が「公開してよい」と明示した場合だけ公開 JSON に入れる。
+        # 入力 CSV には引用・再頒布が許されないコメントが混ざりうるため、既定では件数だけを出す。
+        if config.get("enable_original_comments") is True:
+            results["comments"] = _build_comments_value(comments, relation_df, hidden_properties_map)
         results["comment_num"] = len(comments)
-        results["translations"] = _build_translations(config)
         # 属性情報のカラムは、元データに対して指定したカラムとclassificationするカテゴリを合わせたもの
         results["propertyMap"] = _build_property_map(arguments, comments, hidden_properties_map, config)
 
@@ -119,12 +167,16 @@ def hierarchical_aggregation(config) -> bool:
         results["overview"] = overview
 
         # Convert non-serializable NumPy types to native Python types
+        # （dict を作り直すので、以降 results["config"] を書き換えても呼び出し元の config は変わらない）
         results = json_serialize_numpy(results)
-
-        with open(path, "w", encoding="utf-8") as file:
-            json.dump(results, file, indent=2, ensure_ascii=False)
         # TODO: サンプリングロジックを実装したいが、現状は全件抽出
-        create_custom_intro(config)
+        results["config"]["intro"] = create_custom_intro(config)
+        # 訳は原文（ラベル・概要・イントロなど）が確定してから、それに合うものだけを入れる
+        results["translations"] = _build_translations(config, results)
+
+        # 公開 API が読み続けるファイルなので、一時ファイルに書いてから差し替え、1 回で書き終える。
+        # 公開用のホワイトリスト版 public_result.json も同じ場所に書く（analysis_core.public_result）
+        write_result_files(path, results)
         if config["is_pubcom"]:
             add_original_comments(labels, arguments, relation_df, clusters, config)
         return True
@@ -136,14 +188,14 @@ def hierarchical_aggregation(config) -> bool:
         raise
 
 
-def create_custom_intro(config):
+def create_custom_intro(config) -> str:
+    """hierarchical_result.json の config.intro に入れる、件数とモデルを添えた調査概要を返す"""
     output_base_dir = config.get("_output_base_dir", "outputs")
     input_base_dir = config.get("_input_base_dir", "inputs")
 
     dataset = config["output_dir"]
     args_path = f"{output_base_dir}/{dataset}/args.csv"
     comments = read_input_csv(f"{input_base_dir}/{config['input']}.csv")
-    result_path = f"{output_base_dir}/{dataset}/hierarchical_result.json"
 
     input_count = len(comments)
     args_count = len(pl.read_csv(args_path))
@@ -159,12 +211,18 @@ def create_custom_intro(config):
         provider = config.get("provider", "openai")
         model = config.get("model", "unknown")
 
+        # Azure は config のモデル名（管理画面の固定値 azure-server など）ではなく、サーバーに設定した
+        # デプロイを使う。使っていないモデル名や内部値を公開される文に載せない
+        if provider == "azure":
+            return "Azure OpenAI API（サーバー設定のモデル）"
+
         # プロバイダー名をマッピング
         provider_names = {
             "openai": "OpenAI API",
-            "azure": "Azure OpenAI API",
+            "gemini": "Google Gemini API",
             "openrouter": "OpenRouter API",
             "local": "Local LLM",
+            "bedrock": "Amazon Bedrock",
         }
 
         provider_name = provider_names.get(provider, f"{provider} API")
@@ -177,15 +235,9 @@ def create_custom_intro(config):
 """
 
     intro = config["intro"]
-    custom_intro = base_custom_intro.format(
+    return base_custom_intro.format(
         intro=intro, processed_num=processed_num, args_count=args_count, llm_provider=llm_provider
     )
-
-    with open(result_path, encoding="utf-8") as f:
-        result = json.load(f)
-    result["config"]["intro"] = custom_intro
-    with open(result_path, "w", encoding="utf-8") as f:
-        json.dump(result, f, indent=2, ensure_ascii=False)
 
 
 def add_original_comments(labels, arguments, relation_df, clusters, config):
@@ -246,7 +298,8 @@ def add_original_comments(labels, arguments, relation_df, clusters, config):
     )
 
     # 保存
-    final_df.write_csv(f"{output_base_dir}/{config['output_dir']}/final_result_with_comments.csv")
+    with atomic_output_path(f"{output_base_dir}/{config['output_dir']}/final_result_with_comments.csv") as tmp_path:
+        final_df.write_csv(tmp_path)
 
 
 def _build_arguments(
@@ -266,13 +319,12 @@ def _build_arguments(
     # Prepare for merging with original comments to get attributes
     comments_copy = comments.with_columns(pl.col("comment-id").cast(pl.Utf8))
 
-    # Get argument to comment mapping
-    arg_comment_map = {}
+    # relations.csv の各行は1つの出典。最初の出典は旧形式の代表として保持する。
+    comment_ids_by_arg: dict[str, dict[str, None]] = {}
     if "comment-id" in relation_df.columns:
-        relation_df_copy = relation_df.with_columns(pl.col("comment-id").cast(pl.Utf8))
-        arg_comment_map = dict(
-            zip(relation_df_copy["arg-id"].to_list(), relation_df_copy["comment-id"].to_list(), strict=False)
-        )
+        for arg_id, comment_id in relation_df.select("arg-id", pl.col("comment-id").cast(pl.Utf8)).iter_rows():
+            if comment_id:
+                comment_ids_by_arg.setdefault(str(arg_id), {})[comment_id] = None
 
     # Find attribute columns in comments dataframe
     attribute_columns = [col for col in comments.columns if col.startswith("attribute_")]
@@ -288,11 +340,12 @@ def _build_arguments(
             cluster_ids.append(str(row[cluster_column]))  # Convert to string to ensure serializable
 
         # Create base argument
-        comment_id = arg_comment_map.get(row["arg-id"], "")
+        arg_id = str(row["arg-id"])
+        sources = comment_source_fields(comment_ids_by_arg.get(arg_id, ()))
         argument: Argument = {
-            "arg_id": str(row["arg-id"]),  # Convert to string to ensure serializable
+            "arg_id": arg_id,
             "argument": str(row["argument"]),
-            "comment_id": str(comment_id) if comment_id else "",
+            **sources,
             "x": float(row["x"]),  # Convert to native float
             "y": float(row["y"]),  # Convert to native float
             "p": 0,  # NOTE: 一旦全部0でいれる
@@ -302,8 +355,8 @@ def _build_arguments(
         }
 
         # Add attributes and URL if available
-        if row["arg-id"] in arg_comment_map:
-            comment_id = arg_comment_map[row["arg-id"]]
+        comment_id = sources["comment_id"]
+        if comment_id:
             comment_row = comments_lookup.get(comment_id)
 
             if comment_row is not None:
@@ -336,7 +389,7 @@ def _build_arguments(
     return arguments
 
 
-def _merge_opinion_classifications(arguments: list[Argument], path: str) -> int:
+def _merge_opinion_classifications(arguments: list[Argument], path: str, input_columns: Collection[str] = ()) -> int:
     """Attach opinion classification labels (yes/no per label) to ``arguments[].attributes``.
 
     The labels come from the optional ``opinion_classification`` step. They are added
@@ -350,6 +403,8 @@ def _merge_opinion_classifications(arguments: list[Argument], path: str) -> int:
     label_columns = [col for col in classifications.columns if col != "arg-id"]
     if not label_columns:
         return 0
+    # 再集計で再利用する CSV には、現在の設定にない以前のラベル ID が残っていることがある。
+    validate_input_attribute_collisions(input_columns, dict.fromkeys(label_columns, "opinion_classification"))
     lookup = {
         str(row["arg-id"]): {col: row[col] for col in label_columns} for row in classifications.iter_rows(named=True)
     }
@@ -366,6 +421,70 @@ def _merge_opinion_classifications(arguments: list[Argument], path: str) -> int:
 
     print(f"意見分類ラベルを付与: {updated}/{len(arguments)}件 ({', '.join(label_columns)})")
     return updated
+
+
+def _merge_opinion_scores(arguments: list[Argument], path: str, column: str) -> int:
+    """Attach one numeric per-opinion score (``stance_score`` / ``novelty_score``) to ``arguments[].attributes``.
+
+    The scores come from the optional ``opinion_stance`` / ``opinion_novelty`` steps. Empty values
+    (e.g. a stance that could not be judged) are left out so the viewer's numeric range filter
+    only sees real numbers. Returns the number of arguments updated.
+    """
+    if not os.path.exists(path):
+        return 0
+
+    scores = pl.read_csv(path, infer_schema_length=0)
+    if column not in scores.columns:
+        return 0
+    lookup: dict[str, float] = {}
+    for row in scores.iter_rows(named=True):
+        value = row[column]
+        if value is None or str(value).strip() == "":
+            continue
+        lookup[str(row["arg-id"])] = float(value)
+
+    updated = 0
+    for argument in arguments:
+        score = lookup.get(argument["arg_id"])
+        if score is None:
+            continue
+        attributes = dict(argument["attributes"] or {})
+        attributes[column] = score
+        argument["attributes"] = attributes
+        updated += 1
+
+    print(f"意見スコアを付与: {updated}/{len(arguments)}件 ({column})")
+    return updated
+
+
+def read_clusters(path) -> pl.DataFrame:
+    """hierarchical_clusters.csv を読む。クラスタ id の列は文字列のまま読む。
+
+    llm_grouping の指定カテゴリは利用者が付けた id をそのまま使う。型推論で数値にすると
+    "00" や "-0" が 0 → "0"（root の id）に化け、"01" と "1" も同じ id になる。
+    """
+    columns = pl.read_csv(path, n_rows=0).columns
+    id_columns = {col: pl.Utf8 for col in columns if col.startswith("cluster-level-") and col.endswith("-id")}
+    return pl.read_csv(path, schema_overrides=id_columns)
+
+
+def read_merge_labels(path) -> pl.DataFrame:
+    """hierarchical_merge_labels.csv を読む。
+
+    管理画面のラベル編集（apps/api の ClusterRepository.update_csv）は csv モジュールで全行を書き直すので、
+    空の label / description は引用符なしの空欄になる。polars の既定ではこれが null になり、
+    公開 JSON に文字列 'None' が出てしまうため、空欄は空文字列として読む。
+    read_csv の missing_utf8_is_empty_string は polars 2 で無くなったので、読んだ後に null を空文字列にする。
+    """
+    # id / parent も文字列のまま読む（read_clusters と同じ理由）
+    labels = pl.read_csv(
+        path, schema_overrides={"id": pl.Utf8, "parent": pl.Utf8, "label": pl.Utf8, "description": pl.Utf8}
+    )
+    return labels.with_columns(pl.col("label", "description").fill_null(""))
+
+
+def _text_or_empty(value) -> str:
+    return "" if value is None else str(value)
 
 
 def _build_cluster_value(melted_labels: pl.DataFrame, total_num: int) -> list[Cluster]:
@@ -387,8 +506,8 @@ def _build_cluster_value(melted_labels: pl.DataFrame, total_num: int) -> list[Cl
             int(melted_label["level"]) if isinstance(melted_label["level"], int | np.integer) else melted_label["level"]
         )
         cluster_id = str(melted_label["id"])
-        label = str(melted_label["label"])
-        takeaway = str(melted_label["description"])
+        label = _text_or_empty(melted_label["label"])
+        takeaway = _text_or_empty(melted_label["description"])
         value = (
             int(melted_label["value"]) if isinstance(melted_label["value"], int | np.integer) else melted_label["value"]
         )
@@ -417,32 +536,56 @@ def _build_cluster_value(melted_labels: pl.DataFrame, total_num: int) -> list[Cl
 
 def _build_comments_value(
     comments: pl.DataFrame,
-    arguments: pl.DataFrame,
+    relation_df: pl.DataFrame,
     hidden_properties_map: dict[str, list[str]],
-):
+) -> dict[str, dict[str, str]]:
+    """公開 JSON の comments（comment-id → 元コメント本文）を組み立てる。
+
+    - 意見（argument）に紐づいたコメントだけを入れる。抽出で意見が出なかったコメントは公開しない
+    - comment-id は入力 CSV の文字列のまま使う（"001" のような先頭ゼロや数値精度外の ID を崩さない）
+    - hidden_properties で非公開にした属性値を持つコメントは、本文も出さない
+    """
     comment_dict: dict[str, dict[str, str]] = {}
-    useful_comment_ids = set(arguments["comment-id"].to_list())
-    for row in comments.iter_rows(named=True):
-        id = row["comment-id"]
-        if id in useful_comment_ids:
-            res = {"comment": row["comment-body"]}
-            should_skip = any(row[prop] in hidden_values for prop, hidden_values in hidden_properties_map.items())
-            if should_skip:
-                continue
-            comment_dict[str(id)] = res
+    if "comment-id" not in relation_df.columns:
+        return comment_dict
+    useful_comment_ids = set(relation_df.with_columns(pl.col("comment-id").cast(pl.Utf8))["comment-id"].to_list())
+    comments_copy = comments.with_columns(pl.col("comment-id").cast(pl.Utf8))
+    for row in comments_copy.iter_rows(named=True):
+        comment_id = row["comment-id"]
+        if comment_id not in useful_comment_ids:
+            continue
+        should_skip = any(
+            prop in row and row[prop] in hidden_values for prop, hidden_values in hidden_properties_map.items()
+        )
+        if should_skip:
+            continue
+        body = row.get("comment-body")
+        if body is None:
+            continue
+        comment_dict[str(comment_id)] = {"comment": str(body)}
 
     return comment_dict
 
 
-def _build_translations(config):
+def _build_translations(config, results):
+    """出力ディレクトリの translations.json から、今の原文に合う訳を取り出す。
+
+    kouchou-translate は訳を translations.json にも残す。集計は hierarchical_result.json を毎回作り直すので、
+    ここで読み直さないと、編集後の再集計で訳が消える。原文が変わった項目の訳は fresh_translations が落とす。
+    """
     output_base_dir = config.get("_output_base_dir", "outputs")
+    path = f"{output_base_dir}/{config['output_dir']}/{TRANSLATIONS_FILENAME}"
 
     languages = list(config.get("translation", {}).get("languages", []))
-    if len(languages) > 0:
-        with open(f"{output_base_dir}/{config['output_dir']}/translations.json", encoding="utf-8") as f:
-            translations = f.read()
-        return json.loads(translations)
-    return {}
+    if not os.path.exists(path):
+        if len(languages) > 0:
+            raise FileNotFoundError(f"config.translation.languages is set but {path} does not exist")
+        return {}
+    with open(path, encoding="utf-8") as f:
+        stored = json.load(f)
+    if not isinstance(stored, dict):
+        return {}
+    return fresh_translations(stored, results)
 
 
 def _build_property_map(

@@ -8,8 +8,7 @@ kouchou-ai には3種類のプラグインシステムがあります：
 
 自作プラグインの私的利用・配布・サービス提供の違いは、[ライセンスと結果の公開](../user-guide/license.md)を参照してください。
 
-サンプルとして YouTube 入力プラグインと階層リスト可視化プラグインを同梱しています。
-入力は環境変数、可視化は `visualization_config` で有効化する運用です。
+入力プラグインのサンプルとして YouTube 入力プラグインを同梱しています（環境変数で有効化）。可視化プラグインは散布図・ツリーマップ・階層リスト（詳細モード）の 3 つが組み込みで、`visualization_config` で表示する組み合わせを変えられます。階層リストは plugin システムの実装例としても読めます。
 
 ---
 
@@ -38,8 +37,9 @@ Admin UIから外部サービスのデータを取り込むためのプラグイ
 Twitter input plugin for fetching tweets.
 """
 
-import pandas as pd
 from typing import Any
+
+import polars as pl
 
 from src.plugins.base import InputPlugin, PluginManifest, PluginSetting, SettingType
 from src.plugins.registry import PluginRegistry
@@ -81,8 +81,8 @@ class TwitterPlugin(InputPlugin):
             return False, "無効なTwitter URLです"
         return True, None
 
-    def fetch_data(self, source: str, **options: Any) -> pd.DataFrame:
-        """データを取得してDataFrameで返す"""
+    def fetch_data(self, source: str, **options: Any) -> pl.DataFrame:
+        """データを取得して polars の DataFrame で返す"""
         # 設定が完了しているか確認（必須）
         self.ensure_configured()
 
@@ -100,7 +100,7 @@ class TwitterPlugin(InputPlugin):
 
         # 必須カラム: comment-id, comment-body, source, url
         # オプション: attribute_* で追加属性
-        return pd.DataFrame([
+        return pl.DataFrame([
             {
                 "comment-id": "tweet_123",
                 "comment-body": "投稿内容",
@@ -176,7 +176,7 @@ apps/api/src/plugins/
 
 ## fetch_data の戻り値
 
-`fetch_data()` は以下のカラムを持つ `pd.DataFrame` を返す必要があります：
+`fetch_data()` は以下のカラムを持つ `polars.DataFrame` を返す必要があります（pandas の DataFrame ではありません。API の依存には pandas が含まれていないため、`import pandas` するとプラグインが読み込まれません）：
 
 ### 必須カラム
 
@@ -261,7 +261,9 @@ analysis-core は、分析パイプラインの各ステップをプラグイン
 |-------------|------|
 | `analysis.extraction` | コメントから意見を抽出 |
 | `analysis.opinion_classification` | 意見ごとに yes/no ラベル（侮辱・ヘイト表現、政策提案）を付与（任意、既定は無効） |
+| `analysis.opinion_stance` | 意見ごとに対象への賛否スコア（-1.0〜+1.0）を付与（任意、既定は無効） |
 | `analysis.embedding` | 埋め込みベクトル生成 |
+| `analysis.opinion_novelty` | 意見ごとに他の意見からの遠さ（新規性 0.0〜1.0）を埋め込みから付与（任意、既定は無効、LLM 不使用） |
 | `analysis.hierarchical_clustering` | 階層クラスタリング |
 | `analysis.hierarchical_initial_labelling` | 初期ラベリング |
 | `analysis.hierarchical_merge_labelling` | 統合ラベリング |
@@ -278,6 +280,9 @@ analysis-core は、分析パイプラインの各ステップをプラグイン
 最も簡単なプラグイン作成方法は `@step_plugin` デコレータを使用することです。
 
 ```python
+# my_plugin.py
+import polars as pl
+
 from analysis_core.plugin import (
     step_plugin,
     StepContext,
@@ -301,15 +306,16 @@ def custom_analysis_plugin(
 ) -> StepOutputs:
     """カスタム分析を実行"""
 
-    # 入力ファイルを読み込み
-    args_path = inputs.artifacts.get("arguments")
+    # 入力ファイル（抽出された意見の args.csv）を読み込み
+    args_path = inputs.artifacts["arguments"]
+    args_df = pl.read_csv(args_path)
 
-    # 処理を実行
-    # ...
+    # 処理を実行（例: 意見ごとの文字数を数える）
+    result_df = args_df.with_columns(pl.col("argument").str.len_chars().alias("length"))
 
     # 結果を保存
     output_path = ctx.output_dir / "custom_result.csv"
-    # result_df.to_csv(output_path, index=False)
+    result_df.write_csv(output_path)
 
     return StepOutputs(
         artifacts={"custom_result": output_path},
@@ -475,13 +481,22 @@ for p in loaded:
 
 ### 環境変数で指定
 
-```bash
-# プラグインディレクトリを環境変数で指定
-export ANALYSIS_PLUGINS_PATH=/path/to/plugins:/another/path
+`ANALYSIS_PLUGINS_PATH` は、Python API の `load_all_plugins()`（内部で `discover_plugin_directories()`）が読むプラグインディレクトリの一覧です。区切りは OS のパス区切り（Linux / macOS は `:`）です。
 
-# パイプライン実行時に自動的に読み込まれる
-python -m analysis_core --config config.json
+```python
+from analysis_core.plugin import get_registry, load_all_plugins
+from analysis_core.workflow import WorkflowEngine
+
+# ANALYSIS_PLUGINS_PATH=/path/to/plugins:/another/path を設定して実行する。
+# 組み込みプラグインを先に登録し、そのあと外部プラグインを登録する（同じ ID は外部側で置き換える）
+loaded = load_all_plugins(get_registry())
+
+engine = WorkflowEngine()  # 読み込んだ外部プラグインを含むグローバルレジストリを使う
 ```
+
+`load_all_plugins()` は `ANALYSIS_PLUGINS_PATH` のほかに、カレントディレクトリの `plugins/analysis/` も探します。信頼できないディレクトリで実行しないでください。
+
+**注意**: CLI（`kouchou-analyze` / `python -m analysis_core`）と、管理画面からのレポート作成（API が CLI を起動する経路）は、外部プラグインを読み込みません。`ANALYSIS_PLUGINS_PATH` を設定しても無視され、組み込みのステップで実行されます。外部プラグインで組み込みのステップを置き換えたり新しいステップを使ったりするには、上のように Python API で読み込み、`WorkflowEngine` でワークフローを実行してください。
 
 ## ワークフローでの使用
 
@@ -519,6 +534,15 @@ workflow = WorkflowDefinition(
 LLMを使用するプラグインの例：
 
 ```python
+# my_llm_plugin.py
+import json
+
+import polars as pl
+
+from analysis_core.plugin import StepContext, StepInputs, StepOutputs, step_plugin
+from analysis_core.services.llm import request_to_chat_ai
+
+
 @step_plugin(
     id="mycompany.llm_analysis",
     version="1.0.0",
@@ -531,59 +555,78 @@ def llm_analysis_plugin(
     inputs: StepInputs,
     config: dict,
 ) -> StepOutputs:
-    from analysis_core.services.llm import request_to_chat_ai
-
     # プロンプトを取得（configから、またはデフォルト）
     prompt = config.get("prompt", "Analyze the following...")
     model = config.get("model", ctx.model)
 
+    # 分析対象の意見を読み込み
+    arguments = pl.read_csv(inputs.artifacts["arguments"])["argument"].to_list()
+
     # LLMリクエスト
-    response = request_to_chat_ai(
-        messages=[{"role": "user", "content": prompt}],
+    # 戻り値は (応答テキスト, 入力トークン数, 出力トークン数, 合計トークン数) のタプル
+    response_text, token_input, token_output, token_total = request_to_chat_ai(
+        messages=[
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": "\n".join(arguments)},
+        ],
         model=model,
         provider=ctx.provider,
+        local_llm_address=ctx.local_llm_address,
+        user_api_key=ctx.user_api_key,
     )
+
+    # 結果を保存
+    output_path = ctx.output_dir / "analysis_result.json"
+    output_path.write_text(json.dumps({"result": response_text}, ensure_ascii=False), encoding="utf-8")
 
     # トークン使用量を記録
     return StepOutputs(
         artifacts={"analysis_result": output_path},
-        token_usage=response.get("total_tokens", 0),
-        token_input=response.get("prompt_tokens", 0),
-        token_output=response.get("completion_tokens", 0),
+        token_usage=token_total,
+        token_input=token_input,
+        token_output=token_output,
     )
 ```
 
 ## テスト
 
-プラグインのテスト例：
+クイックスタートの `custom_analysis_plugin`（`my_plugin.py`）のテスト例です。pytest の `tmp_path` に入力ファイルを用意して実行します。
+
+`@step_plugin` を付けた関数は `FunctionPlugin` オブジェクトに置き換わるため、関数のように直接呼び出すことはできません。`.run(ctx, inputs, config)` で実行してください。
 
 ```python
-import pytest
 from pathlib import Path
+
 from analysis_core.plugin import StepContext, StepInputs
 
-def test_custom_plugin():
+from my_plugin import custom_analysis_plugin
+
+
+def test_custom_analysis_plugin(tmp_path: Path):
+    # テスト用の入力ファイル
+    args_path = tmp_path / "args.csv"
+    args_path.write_text("arg-id,argument\nA1_0,公園を増やしてほしい\n", encoding="utf-8")
+
     # テスト用コンテキスト
     ctx = StepContext(
-        output_dir=Path("/tmp/test_output"),
-        input_dir=Path("/tmp/test_input"),
+        output_dir=tmp_path,
+        input_dir=tmp_path,
         dataset="test",
         provider="openai",
         model="gpt-4o-mini",
     )
 
     # テスト用入力
-    inputs = StepInputs(
-        artifacts={"arguments": Path("/tmp/test_input/args.csv")},
-    )
+    inputs = StepInputs(artifacts={"arguments": args_path})
 
-    # プラグイン実行
-    result = custom_step_plugin(ctx, inputs, {"threshold": 0.5})
+    # プラグイン実行（直接呼び出しではなく run() を使う）
+    result = custom_analysis_plugin.run(ctx, inputs, {})
 
     # 検証
-    assert result.artifacts.get("custom_result") is not None
     assert result.artifacts["custom_result"].exists()
 ```
+
+LLM を使うプラグインをテストするときは、`unittest.mock.patch("my_llm_plugin.request_to_chat_ai", return_value=("応答", 10, 5, 15))` のように LLM の呼び出しを差し替えると、API を呼ばずに確かめられます。
 
 ## ベストプラクティス
 
@@ -654,13 +697,33 @@ apps/public-viewer/components/charts/
 ├── plugins/
 │   ├── types.ts          # プラグインの型定義
 │   ├── registry.ts       # プラグインレジストリ
-│   ├── scatter.tsx       # 散布図プラグイン (scatterAll, scatterDensity)
+│   ├── scatter.tsx       # 散布図プラグイン (scatterAll, scatterDetail, scatterDensity)
 │   ├── treemap.tsx       # ツリーマップ プラグイン
 │   └── hierarchy-list.tsx # 階層リストプラグイン
 ├── ScatterChart.tsx       # 散布図コンポーネント
 ├── TreemapChart.tsx       # ツリーマップコンポーネント
 ├── HierarchyListChart.tsx # 階層リストコンポーネント
 └── SelectChartButton.tsx  # チャート選択UI
+```
+
+## 可視化プラグインの契約
+
+- プラグイン ID とモード ID は、それぞれレジストリ内で一意にする。保存済み設定や切替操作はモード ID を参照するため、公開済みの ID は維持する。組み込みレジストリは重複と manifest の検証エラーを登録時に検出する。
+- レポートの `enabledCharts` がある場合、登録済みでそのリストに含まれるモードだけを提示する。リストが省略されたレポートには従来の既定値を使う。新しい任意モードは、登録と併せて既定表示に追加するかどうかを決める。管理画面から選ばせる場合は、管理画面で保存・公開し、同じ ID でビューアに表示されるところまで確認する。
+- 必要なデータは `ChartMode.isDisabled` で判定する。判定にはフィルター適用前の公開結果を使う。モードは現在の選択、指定された代替候補、`chartOrder` を反映した表示順の先頭の順に、利用可能なものから選ぶ。候補がすべて無効なら案内を表示し、表示設定から復帰できる。
+- 描画は公開結果と `ChartRenderContext` を使う。`filteredArgumentIds` が `undefined` なら全件、空配列なら該当 0 件として扱う。意見の件数・本文・出典は同じ絞り込みに従い、出典の公開設定を尊重する。前計算した追加データが必要なら、[公開結果の契約](public-result.md)に項目と参照先を記載し、項目のない旧レポートや不正な参照で安全に表示を省けることを試す。
+- 追加時は組み込みレジストリに他のビューと一緒に登録し、通常表示と全画面、欠損データ、フィルターの該当 0 件、旧レポートをテストする。意見の選択や画面間の往復がある場合は、その状態もブラウザで確認する。
+
+### Lean と実装の照合
+
+[ChartSelection.lean](https://github.com/digitaldemocracy2030/kouchou-ai/blob/main/apps/public-viewer/verification/ChartSelection.lean) は、登録済みで有効化されたモードの順序付きリストを入力にする。無効なモードを選ばず、優先順位に従い、利用可能な候補が 0 件のときだけ選択を返さないことを証明する。CI の `Visualization Plugin Contract` は Lean が出した期待値とビューアの TypeScript 関数を比較する。登録の一意性、必要データの判定、描画や操作は Jest とブラウザで確認する。
+
+ローカルでは Lean と Node.js 22 を使い、リポジトリのルートから以下を実行する。
+
+```sh
+cd apps/public-viewer/verification
+lean --run ChartSelection.lean > /tmp/chart-selection.json
+node --experimental-strip-types check-selection.mjs < /tmp/chart-selection.json
 ```
 
 ## クイックスタート：新しいチャートプラグインの作成
@@ -691,7 +754,8 @@ export function MyCustomChart({ clusterList, argumentList, filteredArgumentIds }
 
 ```tsx
 // apps/public-viewer/components/charts/plugins/my-custom.tsx
-import { MyCustomIcon } from "@/components/icons/ViewIcons";
+// アイコンは既存のものを使う例。独自のアイコンを使う場合は components/icons/ViewIcons.tsx に追加する
+import { ListViewIcon as MyCustomIcon } from "@/components/icons/ViewIcons";
 import { MyCustomChart } from "../MyCustomChart";
 import type { ChartPlugin, ChartRenderContext } from "./types";
 
@@ -704,7 +768,7 @@ export const myCustomPlugin: ChartPlugin = {
     icon: MyCustomIcon,                 // アイコンコンポーネント
     modes: [                            // このプラグインが提供するモード
       {
-        id: "customView",               // モードID（ChartTypeに追加が必要）
+        id: "customView",               // モードID（レポートの enabledCharts に加えるID。Step 5 参照）
         label: "カスタム",              // 表示ラベル
         icon: MyCustomIcon,
       },
@@ -739,6 +803,7 @@ ChartType は既知のID + 任意文字列を許容するため、サーバや�
 // apps/public-viewer/type.ts
 export type ChartType =
   | "scatterAll"
+  | "scatterDetail"
   | "scatterDensity"
   | "treemap"
   | "hierarchyList"
@@ -756,6 +821,39 @@ export function loadBuiltinChartPlugins(): void {
   chartRegistry.register(myCustomPlugin);
 }
 ```
+
+### Step 5: レポートで表示を有効にする
+
+レジストリに登録しただけでは、新しいモードはどのレポートのタブにも表示されません。公開ビューアは、レポートの可視化設定 `enabledCharts` に含まれるモードだけを表示するためです（[レポートごとのチャート設定](#レポートごとのチャート設定)）。
+
+- 可視化設定を保存していないレポートでは、ビューアの既定値（`DEFAULT_ENABLED_CHARTS` の `scatterAll` / `scatterDetail` / `scatterDensity` / `treemap` に `hierarchyList` を加えたもの）が使われます
+- 管理画面の可視化設定ダイアログは、選べるチャートが固定の一覧（`AVAILABLE_CHARTS`）なので、新しいモードを選べません
+
+表示するレポートごとに、管理用 API（`PATCH /admin/reports/{slug}/visualization-config`）で `enabledCharts`（必要なら `chartOrder`・`defaultChart`）にモード ID を加えます。この API は設定全体を置き換えます（送らなかった項目は既定値に戻ります）。先に `GET /admin/reports/{slug}/visualization-config` で今の設定を取得し、それにモード ID を加えて送ってください。
+
+```bash
+# 今の設定を取得し、enabledCharts に customView を加えて送り直す
+# （設定が未保存なら、ビューアの既定の 5 種に customView を加えたものを保存する）
+curl -s "http://localhost:8000/admin/reports/<slug>/visualization-config" \
+  -H "x-api-key: <ADMIN_API_KEY>" \
+  | jq '(.visualizationConfig // {"version": "1", "enabledCharts": ["scatterAll", "scatterDetail", "scatterDensity", "treemap", "hierarchyList"]})
+        | .enabledCharts += ["customView"]' \
+  | curl -s -X PATCH "http://localhost:8000/admin/reports/<slug>/visualization-config" \
+      -H "x-api-key: <ADMIN_API_KEY>" \
+      -H "Content-Type: application/json" \
+      -d @-
+```
+
+API で加えたモード ID は、その後に管理画面のダイアログで設定を保存しても残ります。
+
+すべてのレポートで既定で表示したい場合は、ビューアの既定値を変更します。既定値は次のように複数の場所にあり、それぞれ値が違うので注意してください。
+
+| 場所 | 使われる場面 |
+|------|------------|
+| `apps/public-viewer/components/charts/SelectChartButton.tsx` の `DEFAULT_ENABLED_CHARTS` | 可視化設定が無いときの既定（下の `DEFAULT_READING_CHARTS` の元） |
+| `apps/public-viewer/components/report/ClientContainer.tsx` の `DEFAULT_READING_CHARTS` | 可視化設定を保存していないレポートを表示するとき |
+| `apps/api/src/schemas/visualization_config.py` の `DEFAULT_REPORT_DISPLAY_CONFIG` | 保存された可視化設定を読めなかったとき |
+| `apps/admin/app/_components/ReportCard/VisualizationConfigDialog/VisualizationConfigDialog.tsx` の `DEFAULT_CONFIG` と `AVAILABLE_CHARTS` | 管理画面のダイアログの初期値と選択肢 |
 
 ## プラグインインターフェース
 
@@ -839,11 +937,12 @@ interface ChartRenderContext {
 
 ### 1. Scatter Plugin (`scatter`)
 
-散布図を表示するプラグイン。2つのモードを提供：
+散布図を表示するプラグイン。3つのモードを提供：
 
 | モード | 説明 |
 |--------|------|
 | `scatterAll` | 全データの散布図表示 |
+| `scatterDetail` | 詳細クラスタ（下の階層）で色分けした散布図表示 |
 | `scatterDensity` | 密度フィルター適用済み表示（条件付きで無効化） |
 
 ### 2. Treemap Plugin (`treemap`)
@@ -856,11 +955,11 @@ interface ChartRenderContext {
 
 ### 3. Hierarchy List Plugin (`hierarchy-list`)
 
-クラスタを展開可能なリストで表示。
+クラスタを展開可能なリストで表示する「全部読む・掘り下げる」ための詳細モード。チームみらい policy-pr-hub の `HierarchicalBulletList` を移植したもので、最下層の意見にはレポート設定 `enable_source_link` が有効なときだけ出典リンクを出す（散布図と同じ条件）。狭い画面の初期表示にも使われる（[狭い画面での閲覧](mobile-reading.md)）。
 
 | モード | 説明 |
 |--------|------|
-| `hierarchyList` | 階層リスト表示 |
+| `hierarchyList` | 階層リスト表示（詳細モード） |
 
 ## レポートごとのチャート設定
 
@@ -942,12 +1041,7 @@ chartRegistry.hasMode(modeId: string): boolean;
 
 ### 衝突検出
 
-レジストリは重複するプラグインIDやモードIDを検出し、警告を出力します：
-
-```
-Chart plugin collision: "scatter" is already registered. Overwriting with new plugin (v2.0.0).
-Chart mode collision: "scatterAll" is already registered by plugin "scatter". Overwriting with plugin "scatter-v2".
-```
+組み込みの `chartRegistry` は、登録済みのプラグイン ID やモード ID と衝突する登録を拒否します。衝突したプラグインの一部のモードだけが登録されることもありません。独立した `ChartPluginRegistry` は既定で警告を出して登録を続けます。
 
 ## テスト
 
@@ -1069,19 +1163,7 @@ import {
 
 ### ストリクトモード
 
-レジストリをストリクトモードに設定すると、バリデーションエラー時に例外をスローします：
-
-```typescript
-import { chartRegistry } from "@/components/charts/plugins";
-
-// 開発環境でストリクトモードを有効化
-if (process.env.NODE_ENV === "development") {
-  chartRegistry.setStrictMode(true);
-}
-
-// エラーのあるプラグインを登録しようとすると例外がスロー
-chartRegistry.register(invalidPlugin); // throws Error
-```
+組み込みレジストリはストリクトモードで動作します。独立したレジストリで同じ検証を使うには `new ChartPluginRegistry(true)` を指定します。バリデーションエラーまたは ID の衝突時に例外をスローします。
 
 ### バリデーションの使用例
 

@@ -7,9 +7,11 @@ from pydantic import ValidationError
 
 from src.config import settings
 from src.schemas.public_report_result import PublicReportResult
-from src.schemas.report import Report, ReportStatus, ReportVisibility
+from src.schemas.report import PublicReport, ReportStatus, ReportVisibility
 from src.schemas.visualization_config import DEFAULT_REPORT_DISPLAY_CONFIG, parse_saved_visualization_config
 from src.services.report_status import load_status_as_reports
+from src.services.report_sync import ReportSyncService
+from src.tenant import current_tenant
 from src.utils.slug_utils import validate_slug
 
 logger = logging.getLogger("uvicorn")
@@ -19,15 +21,43 @@ router = APIRouter()
 api_key_header = APIKeyHeader(name="x-api-key", auto_error=False)
 
 
+def _report_result_path(slug: str):
+    return settings.REPORT_DIR / slug / "hierarchical_result.json"
+
+
+def _ensure_report_result(slug: str) -> bool:
+    """表示に必要な結果ファイルを手元に用意する。
+
+    リクエストのテナントがあるときだけ、そのテナントの S3 から取る。
+    テナントが空のときは他テナントを探さない。
+    """
+    report_path = _report_result_path(slug)
+    if report_path.exists():
+        return True
+    if not current_tenant():
+        return False
+    # 可視化設定も同じ場所に置く。結果だけ取ると、再起動後に表示設定が既定に戻る。
+    ReportSyncService().download_report_artifacts(slug, ("hierarchical_result.json", "visualization_config.json"))
+    return report_path.exists()
+
+
 def _load_validated_report_result(slug: str) -> dict:
-    report_path = settings.REPORT_DIR / slug / "hierarchical_result.json"
+    """公開用レポート結果（docs/development/public-result.md の契約）を返す。
 
-    with open(report_path, encoding="utf-8") as f:
-        report_result = json.load(f)
+    正本の ``hierarchical_result.json`` から、analysis-core の ``build_public_result`` で毎回作る。
+    隣の ``public_result.json`` は同じ関数で書かれた写しだが、ファイル単位で復元・同期されると
+    正本と食い違うことがあり、更新日時ではそれを確かめられない。写しは読まず、正本から作ることで、
+    隠すと指定した属性の列などが古い写しから漏れないようにする（読む量は従来と同じ）。
+    """
+    from analysis_core.public_result import RESULT_FILENAME, build_public_result
 
+    result_path = settings.REPORT_DIR / slug / RESULT_FILENAME
     try:
+        with open(result_path, encoding="utf-8") as f:
+            full_result = json.load(f)
+        report_result = build_public_result(full_result if isinstance(full_result, dict) else {})
         PublicReportResult.model_validate(report_result)
-    except ValidationError as e:
+    except (OSError, json.JSONDecodeError, ValidationError) as e:
         logger.warning(f"Invalid public report result for {slug}: {e}")
         raise HTTPException(status_code=500, detail="Invalid report data") from e
 
@@ -41,19 +71,23 @@ async def verify_public_api_key(api_key: str = Security(api_key_header)):
 
 
 @router.get("/reports", dependencies=[Depends(verify_public_api_key)])
-async def reports() -> list[Report]:
+async def reports() -> list[PublicReport]:
     all_reports = load_status_as_reports()
-    ready_reports = [
-        report for report in all_reports if report.status == ReportStatus.READY and report.is_publicly_visible
+    # 公開用の項目だけに絞る（複製元の slug や管理用の情報を返さない）
+    return [
+        PublicReport.from_report(report)
+        for report in all_reports
+        if report.status == ReportStatus.READY and report.is_publicly_visible
     ]
-    return ready_reports
 
 
 @router.get("/reports/{slug}")
 async def report(slug: str, api_key: str = Depends(verify_public_api_key)) -> dict:
-    """公開可能なレポートに可視化設定を添え、古い密度項目だけを読み込み時に補正する。"""
+    """公開可能なレポートの公開用レポート結果に、公開範囲と可視化設定を添えて返す。
+
+    可視化設定は古い密度項目だけを読み込み時に補正する。
+    """
     validate_slug(slug)
-    report_path = settings.REPORT_DIR / slug / "hierarchical_result.json"
     all_reports = load_status_as_reports()
     target_report_status = next((report for report in all_reports if report.slug == slug), None)
 
@@ -63,7 +97,7 @@ async def report(slug: str, api_key: str = Depends(verify_public_api_key)) -> di
         raise HTTPException(status_code=404, detail="Report is not ready")
     if target_report_status.visibility == ReportVisibility.PRIVATE:
         raise HTTPException(status_code=404, detail="Report is private")
-    if not report_path.exists():
+    if not _ensure_report_result(slug):
         raise HTTPException(status_code=404, detail="Report not found")
 
     report_result = _load_validated_report_result(slug)

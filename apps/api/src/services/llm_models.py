@@ -76,7 +76,8 @@ async def get_openrouter_models() -> list[dict]:
             return [
                 {
                     "value": model.get("id", ""),
-                    "label": f"{model.get('provider', 'unknown')} - {model.get('name', model.get('id', 'unknown'))}",
+                    # /models に provider は無く、name が「提供元: モデル名」の形で提供元を含む
+                    "label": model.get("name") or model.get("id", ""),
                 }
                 for model in data["data"]
             ]
@@ -91,14 +92,15 @@ async def get_local_llm_models(address: str | None = None) -> list[dict]:
         address = "localhost:11434"  # Ollamaのデフォルトポート
 
     # パイプライン (analysis_core) と同じ規則で接続先を決め、同じ認証情報を送る
-    from analysis_core.services.llm import resolve_local_llm_base_url
+    from analysis_core.services.llm import resolve_local_llm_api_key, resolve_local_llm_base_url
 
     base_url = resolve_local_llm_base_url(address)
 
     try:
         client = OpenAI(
             base_url=base_url,
-            api_key=os.environ.get("LOCAL_LLM_API_KEY", "not-needed"),  # OllamaとLM Studioは認証不要
+            # 管理画面は入力途中のアドレスでも自動取得するので、鍵は許可した接続先にだけ付ける
+            api_key=resolve_local_llm_api_key(base_url),
         )
 
         import asyncio
@@ -124,6 +126,9 @@ async def _discover_models_by_provider(provider: str, address: str | None = None
         return await get_gemini_models()
     elif provider == "local":
         return await get_local_llm_models(address)
+    elif provider == "bedrock":
+        # LiteLLM に別名が残っていても一覧に出さないよう、カタログだけを返す
+        return []
     else:
         raise ValueError(f"Unknown provider: {provider}")
 

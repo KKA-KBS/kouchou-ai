@@ -14,7 +14,7 @@
 
 ## 入力プラグインの出力（`inputs/*.csv`）
 
-入力プラグインの `fetch_data()` は `pandas.DataFrame` を返し、`save_to_csv()` により `inputs/{name}.csv` として保存されます。
+入力プラグインの `fetch_data()` は `polars.DataFrame` を返し、`save_to_csv()` により `inputs/{name}.csv` として保存されます。
 
 ### 必須カラム（実運用で必ず必要）
 
@@ -64,12 +64,14 @@ analysis-core の標準ワークフローは、次のステップでファイル
 |---|---|---|
 | `analysis.extraction` | `args.csv`, `relations.csv` | CSV |
 | `analysis.opinion_classification`（任意） | `opinion_classifications.csv`, `opinion_classification_summary.json` | CSV / JSON |
+| `analysis.opinion_stance`（任意） | `opinion_stances.csv`, `opinion_stance_summary.json` | CSV / JSON |
 | `analysis.embedding` | `embeddings.pkl` | pickle |
+| `analysis.opinion_novelty`（任意） | `opinion_novelty.csv`, `opinion_novelty_summary.json` | CSV / JSON |
 | `analysis.hierarchical_clustering` | `hierarchical_clusters.csv` | CSV |
 | `analysis.hierarchical_initial_labelling` | `hierarchical_initial_labels.csv` | CSV |
 | `analysis.hierarchical_merge_labelling` | `hierarchical_merge_labels.csv` | CSV |
 | `analysis.hierarchical_overview` | `hierarchical_overview.txt` | text |
-| `analysis.hierarchical_aggregation` | `hierarchical_result.json` | JSON |
+| `analysis.hierarchical_aggregation` | `hierarchical_result.json`, `public_result.json` | JSON |
 | `analysis.hierarchical_visualization` | HTML/静的レポート | directory |
 
 ---
@@ -117,22 +119,58 @@ analysis-core の標準ワークフローは、次のステップでファイル
 
 ---
 
+### 1c) `analysis.opinion_stance`（任意）/ `analysis.opinion_novelty`（任意）
+
+`opinion_stance.enabled = true` / `opinion_novelty.enabled = true` のときだけ実行されます。意見ごとに数値のスコアを付けます。定義と注意点は [意見ごとのスコア](opinion-scores.md) を参照してください。
+
+**`opinion_stances.csv`**（`opinion_stance`、`extraction` の後）
+
+| カラム名 | 型 | 説明 |
+|---|---|---|
+| `arg-id` | string | 意見ID |
+| `stance_score` | float | 対象（`target`、省略時は `question`）への賛否 -1.0〜+1.0。判定不能は空欄 |
+
+**`opinion_novelty.csv`**（`opinion_novelty`、`embedding` の後）
+
+| カラム名 | 型 | 説明 |
+|---|---|---|
+| `arg-id` | string | 意見ID |
+| `novelty_score` | float | 他の意見からの遠さの順位 0.0〜1.0（高いほど遠い） |
+
+それぞれ `opinion_stance_summary.json` / `opinion_novelty_summary.json` に件数（`total`）と注意書き（`note`）を残します。`opinion_stance_summary.json` には平均（`mean`）と 5 区間の件数（`distribution`）を、`opinion_novelty_summary.json` には計算方法（`method`・`params`）と生の値の範囲（`raw_value`）を残します。`hierarchical_aggregation` は有効なステップの CSV を `arguments[].attributes` に **数値** で追加します（空欄の意見には追加しません）。
+
+---
+
 ### 2) `analysis.embedding`
 
 **出力: `embeddings.pkl`**
 
 - Pythonのpickle形式
 - **list[dict]** として保存
-- 各要素は `{ "arg-id": str, "embedding": list[float] }`
+- 各要素は `{ "arg-id": str, "embedding": numpy.ndarray }`（`embedding` は 1 次元・float32 の numpy 配列）
 
 例（概念）:
 
 ```python
+import numpy as np
+
 [
-  {"arg-id": "A1_0", "embedding": [0.12, -0.01, ...]},
-  {"arg-id": "A2_0", "embedding": [0.08, 0.03, ...]},
+  {"arg-id": "A1_0", "embedding": np.array([0.12, -0.01, ...], dtype=np.float32)},
+  {"arg-id": "A2_0", "embedding": np.array([0.08, 0.03, ...], dtype=np.float32)},
 ]
 ```
+
+古いレポートの `embeddings.pkl`（`--reuse-from`・複製・ストレージ同期で残ったもの）は、別の形式のことがあります。
+
+- `embedding` が Python の `list[float]` の `list[dict]`
+- `arg-id` を持たない `list[dict]`（行の順序で `args.csv` と対応）
+- pandas DataFrame（`embedding` 列）。v2.0.0〜v4.0.0 が書いた形式で、読むには pandas が要ります（analysis-core と API の依存には入っていません）。analysis-core は、この形式の `embeddings.pkl` を読むステップ（クラスタリング・LLM grouping）を実行するときに、embedding ステップを再実行して今の形式で作り直します
+
+読む側の注意:
+
+- `list[dict]` の形式なら、`embedding` が ndarray でも list でも、`np.asarray([item["embedding"] for item in records], dtype=np.float32)` で同じ 2 次元配列にそろえられます
+- `embedding` は list ではないので、`+` は連結ではなく要素ごとの和になります。`array_a == array_b` は要素ごとの真偽値の配列を返し、その結果をそのまま `if` の条件に使うと例外（`ValueError`）になります。配列全体が等しいかは `np.array_equal(array_a, array_b)` で比べてください
+- JSON に書き出すときは `.tolist()` で list にしてください（ndarray のままでは `json.dumps` が `TypeError` になります）。float32 由来の誤差で、`0.1` が `0.10000000149011612` のように出ます
 
 ---
 
@@ -194,16 +232,21 @@ analysis-core の標準ワークフローは、次のステップでファイル
 
 ### 7) `analysis.hierarchical_aggregation`
 
-**出力: `hierarchical_result.json`**
+**出力1: `hierarchical_result.json`**（分析の全部入り。再分析・複製・管理画面が使う）
+
+**出力2: `public_result.json`**（公開用。`hierarchical_result.json` から公開してよい項目だけをホワイトリストで写したもの。公開 API・静的書き出し・ビューアが依存してよい契約はこちら。項目と互換性の扱いは [公開用レポート結果（public_result.json）](public-result.md) を参照）
+
+`hierarchical_result.json` を書き換えるステップ（レイアウト生成、翻訳）は `public_result.json` も同時に作り直します。以下は `hierarchical_result.json` の説明です。
 
 主要フィールド：
 
 - `arguments`: 意見一覧
 - `clusters`: クラスタ一覧
 - `comment_num`: 元コメント数
+- `comments`: 元コメント本文（`comment-id` → `{ "comment": 本文 }`）。`config.enable_original_comments = true` のときだけ入り、既定では空。意見に紐づいたコメントだけを含み、`hidden_properties` で非公開にした属性値を持つコメントは除く
 - `overview`: 概要文
 - `propertyMap`: 属性マップ（必要な場合のみ）
-- `translations`: 翻訳データ（存在する場合のみ）
+- `translations`: 翻訳データ（`kouchou-translate` で後から追加。言語コードごとに `clusters` / `overview` / `question` / `intro` / `arguments` の訳。形は `packages/analysis-core/README.md` を参照）
 - `config`: 実行時設定
 
 `arguments` の構造（抜粋）:
@@ -222,7 +265,7 @@ analysis-core の標準ワークフローは、次のステップでファイル
 }
 ```
 
-`attributes` には、入力CSVの `attribute_*` 列に加えて、`opinion_classification` を有効にした場合はラベル列（`"hate_or_insult": "no"`, `"policy_proposal": "yes"`）が入ります。
+`attributes` には、入力CSVの `attribute_*` 列に加えて、`opinion_classification` を有効にした場合はラベル列（`"hate_or_insult": "no"`, `"policy_proposal": "yes"`）、`opinion_stance` / `opinion_novelty` を有効にした場合は数値のスコア（`"stance_score": -0.5`, `"novelty_score": 0.93`）が入ります。
 
 `clusters` の構造（抜粋）:
 

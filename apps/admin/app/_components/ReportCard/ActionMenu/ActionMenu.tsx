@@ -1,6 +1,8 @@
 "use client";
 
+import { PonchieDialog } from "@/app/_components/ReportCard/PonchieDialog/PonchieDialog";
 import { downloadFile } from "@/app/utils/downloadFile";
+import { forkFeatures } from "@/app/utils/forkFeatures";
 import { MenuContent, MenuItem, MenuRoot, MenuTrigger, MenuTriggerItem } from "@/components/ui/menu";
 import { toaster } from "@/components/ui/toaster";
 import type { Report } from "@/type";
@@ -10,6 +12,7 @@ import { useRouter } from "next/navigation";
 import { type Dispatch, type SetStateAction, useState } from "react";
 import { useBuildDownload } from "../../BuildDownloadButton/useBuildDownload";
 import { DeleteDialog } from "../DeleteDialog/DeleteDialog";
+import { PowerPointDialog } from "../PowerPointDialog/PowerPointDialog";
 import { csvDownload } from "./csvDownload";
 import { csvDownloadForWindows } from "./csvDownloadForWindows";
 import { jsonDownload } from "./jsonDownload";
@@ -28,9 +31,11 @@ export function ActionMenu({
   setIsVisualizationConfigDialogOpen,
 }: Props) {
   const [isOpen, setIsOpen] = useState(false);
+  const [powerPointOpen, setPowerPointOpen] = useState(false);
   const { exportStaticHTML } = useBuildDownload();
   const isVisible = report.visibility === "public";
   const router = useRouter();
+  const [ponchieOpen, setPonchieOpen] = useState(false);
 
   return (
     <>
@@ -111,6 +116,12 @@ export function ActionMenu({
               可視化設定
             </MenuItem>
           )}
+          {forkFeatures.ponchie && report.status === "ready" && (
+            <MenuItem value="ponchie" textStyle="body/md/bold" onClick={() => setPonchieOpen(true)}>
+              <FileText />
+              ポンチ絵を作る
+            </MenuItem>
+          )}
           {report.status === "ready" && report.isPubcom && (
             <MenuRoot positioning={{ placement: "right-start", gutter: 4 }}>
               <MenuTriggerItem
@@ -189,6 +200,12 @@ export function ActionMenu({
               JSONダウンロード
             </MenuItem>
           )}
+          {forkFeatures.powerPoint && report.status === "ready" && (
+            <MenuItem value="powerpoint" textStyle="body/md/bold" onClick={() => setPowerPointOpen(true)}>
+              <FileText />
+              PowerPoint 書き出し
+            </MenuItem>
+          )}
           <MenuItem
             value="static-export"
             textStyle="body/md/bold"
@@ -220,7 +237,9 @@ export function ActionMenu({
           </MenuItem>
         </MenuContent>
       </MenuRoot>
+      {powerPointOpen && <PowerPointDialog report={report} onClose={() => setPowerPointOpen(false)} />}
       <DeleteDialog isOpen={isOpen} setIsOpen={setIsOpen} report={report} />
+      {ponchieOpen && <PonchieDialog report={report} onClose={() => setPonchieOpen(false)} />}
     </>
   );
 }

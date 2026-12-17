@@ -62,6 +62,7 @@ export const scatterPlugin: ChartPlugin = {
       showConvexHull,
       onHover,
       onSelectCluster,
+      isFullscreen,
     } = context;
 
     // Calculate target level based on mode
@@ -80,11 +81,13 @@ export const scatterPlugin: ChartPlugin = {
         showClusterLabels={showClusterLabels}
         filteredArgumentIds={filteredArgumentIds}
         config={result.config}
+        comments={result.comments}
         showConvexHull={
           (selectedChart === "scatterDetail" || selectedChart === "scatterAll") && (showConvexHull ?? true)
         }
         onSelectCluster={onSelectCluster}
-        showParentAttribution={selectedChart === "scatterDensity"}
+        isDensityView={selectedChart === "scatterDensity"}
+        isFullscreen={isFullscreen}
       />
     );
   },

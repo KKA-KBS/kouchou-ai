@@ -6,6 +6,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
+import openai
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -186,6 +187,33 @@ class TestVerifyApiKey:
             assert call.call_args.kwargs["timeout_seconds"] == 30
 
     @pytest.mark.parametrize(
+        ("address", "expected_api_key"),
+        [
+            ("https://gateway.example.com", "gateway-token"),
+            ("https://gateway.example.co", "not-needed"),
+        ],
+    )
+    def test_verify_local_sends_key_only_to_allowed_base_urls(self, client, monkeypatch, address, expected_api_key):
+        """接続確認もモデル一覧・パイプラインと同じ規則で LOCAL_LLM_API_KEY を付ける"""
+        from unittest.mock import MagicMock
+
+        monkeypatch.setenv("LOCAL_LLM_API_KEY", "gateway-token")
+        monkeypatch.setenv("LOCAL_LLM_ALLOWED_BASE_URLS", "https://gateway.example.com")
+        llm_client = MagicMock()
+        llm_client.chat.completions.create.return_value = MagicMock(
+            usage=None, choices=[MagicMock(message=MagicMock(content="ok"))]
+        )
+        with patch("analysis_core.services.llm.OpenAI", return_value=llm_client) as openai_cls:
+            response = client.get(
+                "/admin/environment/verify",
+                params={"provider": "local", "model": "llama3", "local_llm_address": address},
+                headers={"x-api-key": "test-api-key"},
+            )
+        assert response.status_code == 200
+        assert response.json()["success"] is True
+        assert openai_cls.call_args.kwargs["api_key"] == expected_api_key
+
+    @pytest.mark.parametrize(
         "params",
         [
             {"provider": "unknown"},
@@ -302,7 +330,189 @@ class TestVerifyApiKey:
             assert data["success"] is False
             assert data["error_type"] == "unknown_error"
             assert "secret stack detail" not in data["message"]
-            assert "secret stack detail" not in data["error_detail"]
+            # 内部例外（プロバイダーの応答ではない）からは詳細を作らない
+            assert data["error_detail"] is None
+            assert "secret stack detail" not in response.text
+
+    @staticmethod
+    def _openai_status_error(status: int, body: object, url: str = "https://example.invalid/private-endpoint"):
+        """実 SDK と同じ組み立てで、プロバイダーの HTTP 応答からの例外を作る（o3-mini の 404 など）"""
+        import httpx
+
+        response = httpx.Response(status, request=httpx.Request("POST", url), json=body)
+        return openai.OpenAI(api_key="sk-dummy-key-for-tests")._make_status_error_from_response(response)
+
+    def test_verify_returns_provider_error_detail_for_unknown_error(self, client):
+        """404 / model_not_found のようなプロバイダーの応答を、汎用メッセージとは別に error_detail で返す"""
+        error = self._openai_status_error(
+            404,
+            {
+                "error": {
+                    "message": "The model `o3-mini` has been deprecated, learn more here: https://platform.openai.com/docs/deprecations",
+                    "type": "invalid_request_error",
+                    "param": None,
+                    "code": "model_not_found",
+                }
+            },
+        )
+        with patch("analysis_core.services.llm.request_to_chat_ai", side_effect=error):
+            response = client.get(
+                "/admin/environment/verify",
+                params={"provider": "openai", "model": "o3-mini"},
+                headers={"x-api-key": "test-api-key"},
+            )
+
+        assert response.status_code == 200
+        data = response.json()
+        assert data["success"] is False
+        assert data["error_type"] == "unknown_error"
+        assert data["message"] == "エラーが発生しました: APIの設定や接続を確認してください。"
+        assert data["error_detail"] == (
+            "HTTP 404 model_not_found: The model `o3-mini` has been deprecated, "
+            "learn more here: https://platform.openai.com/docs/deprecations"
+        )
+        # リクエスト先 URL や SDK の例外メッセージの形は返さない
+        assert "private-endpoint" not in response.text
+        assert "Error code:" not in response.text
+
+    def test_verify_provider_error_detail_for_openai_compatible_providers(self, client):
+        """OpenRouter などの OpenAI 互換 API では code が数値のこともある（ステータスと同じなら繰り返さない）"""
+        error = self._openai_status_error(
+            404, {"error": {"message": "No endpoints found for some/model.", "code": 404}}
+        )
+        with patch("analysis_core.services.llm.request_to_chat_ai", side_effect=error):
+            response = client.get(
+                "/admin/environment/verify",
+                params={"provider": "openrouter", "model": "some/model"},
+                headers={"x-api-key": "test-api-key"},
+            )
+        data = response.json()
+        assert data["error_type"] == "unknown_error"
+        assert data["error_detail"] == "HTTP 404: No endpoints found for some/model."
+
+    def test_verify_azure_returns_guidance_and_provider_error_detail(self, client):
+        """Azure でも案内文はそのままに、プロバイダーの応答があれば詳細を添える"""
+        error = self._openai_status_error(
+            404,
+            {
+                "error": {
+                    "code": "DeploymentNotFound",
+                    "message": "The API deployment for this resource does not exist.",
+                }
+            },
+            url="https://private-resource.openai.azure.com/openai/deployments/private-deployment/chat/completions",
+        )
+        with patch("analysis_core.services.llm.request_to_chat_ai", side_effect=error):
+            response = client.get("/admin/environment/verify?provider=azure", headers={"x-api-key": "test-api-key"})
+        data = response.json()
+        assert data["error_type"] == "unknown_error"
+        assert "AZURE_CHATCOMPLETION_VERSION" in data["message"]
+        assert (
+            data["error_detail"] == "HTTP 404 DeploymentNotFound: The API deployment for this resource does not exist."
+        )
+        assert "private-resource" not in response.text
+        assert "private-deployment" not in response.text
+
+    def test_verify_gemini_returns_provider_error_detail(self, client):
+        error = genai_errors.ClientError(
+            404,
+            {
+                "error": {
+                    "code": 404,
+                    "message": "models/gemini-9.9-flash is not found for API version v1beta",
+                    "status": "NOT_FOUND",
+                }
+            },
+        )
+        with patch("analysis_core.services.llm.request_to_chat_ai", side_effect=error):
+            response = client.get("/admin/environment/verify?provider=gemini", headers={"x-api-key": "test-api-key"})
+        data = response.json()
+        assert data["error_type"] == "unknown_error"
+        assert data["error_detail"] == "HTTP 404 NOT_FOUND: models/gemini-9.9-flash is not found for API version v1beta"
+
+    def test_verify_provider_error_detail_redacts_secrets(self, client):
+        """応答本文にキーが含まれていても、ユーザー入力のキーも含めて伏せ字にする"""
+        user_key = "user-secret-key-abcdef123456"
+        error = self._openai_status_error(
+            400,
+            {"error": {"message": f"Bad key sk-abcdefghijklmnopqrstuvwxyz0123 for {user_key}", "code": "bad_key"}},
+        )
+        with patch("analysis_core.services.llm.request_to_chat_ai", side_effect=error):
+            response = client.get(
+                "/admin/environment/verify?provider=openai",
+                headers={"x-api-key": "test-api-key", "x-user-api-key": user_key},
+            )
+        data = response.json()
+        assert data["error_type"] == "unknown_error"
+        assert "[REDACTED]" in data["error_detail"]
+        assert "sk-abcdefghijklmnopqrstuvwxyz0123" not in response.text
+        assert user_key not in response.text
+
+    def test_verify_provider_error_detail_is_truncated(self, client):
+        error = self._openai_status_error(400, {"error": {"message": "long message " * 200, "code": "too_long"}})
+        with patch("analysis_core.services.llm.request_to_chat_ai", side_effect=error):
+            response = client.get("/admin/environment/verify?provider=openai", headers={"x-api-key": "test-api-key"})
+        detail = response.json()["error_detail"]
+        assert detail.startswith("HTTP 400 too_long: long message long message")
+        assert detail.endswith("...")
+        assert len(detail) == admin_report.MAX_PROVIDER_ERROR_DETAIL_CHARS + len("...")
+
+    def test_verify_non_json_provider_error_returns_only_status(self, client):
+        """HTML などの本文（ゲートウェイのエラーページなど）はそのまま返さず、ステータスだけにする"""
+        import httpx
+
+        request = httpx.Request("POST", "https://example.invalid/private-endpoint")
+        response_obj = httpx.Response(502, request=request, text="<html>Bad Gateway at internal-host</html>")
+        error = openai.OpenAI(api_key="sk-dummy-key-for-tests")._make_status_error_from_response(response_obj)
+        with patch("analysis_core.services.llm.request_to_chat_ai", side_effect=error):
+            response = client.get("/admin/environment/verify?provider=openai", headers={"x-api-key": "test-api-key"})
+        assert response.json()["error_detail"] == "HTTP 502"
+        assert "internal-host" not in response.text
+
+    def test_verify_connection_error_has_no_provider_error_detail(self, client):
+        """応答のない失敗（接続エラー）からは詳細を作らない（接続先を返さないため）"""
+        import httpx
+
+        error = openai.APIConnectionError(
+            message="Connection error.", request=httpx.Request("POST", "http://internal-host:1234/v1/chat/completions")
+        )
+        with patch("analysis_core.services.llm.request_to_chat_ai", side_effect=error):
+            response = client.get(
+                "/admin/environment/verify",
+                params={"provider": "local", "model": "llama3", "local_llm_address": "internal-host:1234"},
+                headers={"x-api-key": "test-api-key"},
+            )
+        data = response.json()
+        assert data["error_type"] == "unknown_error"
+        assert data["error_detail"] is None
+        assert "internal-host" not in response.text
+
+    @pytest.mark.parametrize(
+        ("status", "body", "expected_type"),
+        [
+            (
+                401,
+                {"error": {"message": "Incorrect API key provided", "code": "invalid_api_key"}},
+                "authentication_error",
+            ),
+            (
+                429,
+                {"error": {"message": "You exceeded your current quota", "code": "insufficient_quota"}},
+                "insufficient_quota",
+            ),
+            (429, {"error": {"message": "Rate limit reached", "code": "rate_limit_exceeded"}}, "rate_limit_error"),
+        ],
+    )
+    def test_verify_classified_errors_keep_existing_response(self, client, status, body, expected_type):
+        """認証・残高・レート制限は従来どおり分類済みメッセージだけを返す（詳細は付けない）"""
+        error = self._openai_status_error(status, body)
+        with patch("analysis_core.services.llm.request_to_chat_ai", side_effect=error):
+            response = client.get("/admin/environment/verify?provider=openai", headers={"x-api-key": "test-api-key"})
+        data = response.json()
+        assert data["success"] is False
+        assert data["error_type"] == expected_type
+        assert data["error_detail"] is None
+        assert body["error"]["message"] not in response.text
 
 
 class TestDownloadReportJson:
@@ -612,3 +822,139 @@ def test_azure_verification_guidance_without_exception_details(client, error_kin
     assert "モデルのバージョンではなくAPIバージョン" in data["message"]
     assert "secret detail" not in response.text
     assert "private-endpoint" not in response.text
+
+
+class TestPrepareReportFiles:
+    """成果物を触る前に、今のテナントのレポートか確かめてから手元に補う"""
+
+    def test_rejects_slug_of_another_tenant(self):
+        from fastapi import HTTPException
+
+        with (
+            patch("src.services.tenant_guard.current_tenant", return_value="ashisuto"),
+            patch("src.services.tenant_guard.slug_exists", return_value=False),
+            patch.object(admin_report, "ReportSyncService") as sync,
+        ):
+            with pytest.raises(HTTPException) as error:
+                admin_report._prepare_report_files("demo1-report")
+
+        assert error.value.status_code == 404
+        sync.assert_not_called()
+
+    def test_restores_files_of_own_report(self):
+        with (
+            patch("src.services.tenant_guard.current_tenant", return_value="ashisuto"),
+            patch("src.services.tenant_guard.slug_exists", return_value=True),
+            patch.object(admin_report, "ReportSyncService") as sync,
+        ):
+            admin_report._prepare_report_files("own-report")
+
+        sync.return_value.ensure_local_report_files.assert_called_once_with("own-report")
+
+
+class TestEditRejectsDeletedOrProcessingReport:
+    """削除済み・生成中のレポートへの編集（タイトル・説明、意見グループ名）を受け付けない
+
+    削除済みのレポートを別タブなどから編集すると、再集計の完了時に status が ready に
+    上書きされ、削除前の公開状態のまま復活していた。
+    """
+
+    @pytest.fixture
+    def status_file(self, tmp_path):
+        path = tmp_path / "report_status.json"
+        # DELETE は report_status.json をストレージへ同期する。同期元のパスも同じ一時ファイルに
+        # そろえる（テストの STORAGE_TYPE は local なので、アップロードは何もしない）
+        with (
+            patch.object(report_status, "STATE_FILE", path),
+            patch.object(report_sync.ReportSyncService, "LOCAL_STATUS_FILE_PATH", path),
+        ):
+            yield path
+
+    def _write_status(self, path, status):
+        path.write_text(
+            json.dumps(
+                {
+                    "test-slug": {
+                        "slug": "test-slug",
+                        "status": status,
+                        "title": "t",
+                        "description": "d",
+                        "visibility": ReportVisibility.PUBLIC.value,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    @pytest.mark.parametrize(("status", "expected_code"), [("deleted", 404), ("processing", 409)])
+    def test_update_config_rejects(self, client, status_file, status, expected_code):
+        self._write_status(status_file, status)
+        with (
+            patch("src.routers.admin_report.ConfigRepository") as mock_repo,
+            patch("src.routers.admin_report.execute_aggregation") as mock_execute,
+            patch("src.routers.admin_report.update_report_config") as mock_update,
+        ):
+            response = client.patch(
+                "/admin/reports/test-slug/config",
+                json={"question": "new title"},
+                headers={"x-api-key": "test-api-key"},
+            )
+
+        assert response.status_code == expected_code
+        mock_repo.return_value.update_json.assert_not_called()
+        mock_execute.assert_not_called()
+        mock_update.assert_not_called()
+
+    @pytest.mark.parametrize(("status", "expected_code"), [("deleted", 404), ("processing", 409)])
+    def test_update_cluster_label_rejects(self, client, status_file, status, expected_code):
+        self._write_status(status_file, status)
+        with (
+            patch("src.routers.admin_report.ClusterRepository") as mock_repo,
+            patch("src.routers.admin_report.execute_aggregation") as mock_execute,
+        ):
+            response = client.patch(
+                "/admin/reports/test-slug/cluster-label",
+                json={"id": "1_1", "label": "l", "description": "d"},
+                headers={"x-api-key": "test-api-key"},
+            )
+
+        assert response.status_code == expected_code
+        mock_repo.return_value.update_csv.assert_not_called()
+        mock_execute.assert_not_called()
+
+    def test_delete_then_edit_does_not_launch_aggregation(self, client, status_file):
+        """DELETE の後の PATCH config は 404 になり、再集計を起動しない"""
+        self._write_status(status_file, "ready")
+        report_status.load_status()
+        with (
+            patch("src.routers.admin_report.ConfigRepository") as mock_repo,
+            patch("src.routers.admin_report.execute_aggregation") as mock_execute,
+        ):
+            assert client.delete("/admin/reports/test-slug", headers={"x-api-key": "test-api-key"}).status_code == 200
+            response = client.patch(
+                "/admin/reports/test-slug/config",
+                json={"question": "new title"},
+                headers={"x-api-key": "test-api-key"},
+            )
+
+        assert response.status_code == 404
+        mock_repo.return_value.update_json.assert_not_called()
+        mock_execute.assert_not_called()
+        assert report_status.get_status("test-slug") == "deleted"
+
+    def test_update_config_allows_ready_report(self, client, status_file):
+        self._write_status(status_file, "ready")
+        with (
+            patch("src.routers.admin_report.ConfigRepository") as mock_repo,
+            patch("src.routers.admin_report.execute_aggregation", return_value=True) as mock_execute,
+            patch("src.routers.admin_report.update_report_config", return_value={"slug": "test-slug"}),
+        ):
+            mock_repo.return_value.update_json.return_value = True
+            response = client.patch(
+                "/admin/reports/test-slug/config",
+                json={"question": "new title"},
+                headers={"x-api-key": "test-api-key"},
+            )
+
+        assert response.status_code == 200
+        mock_execute.assert_called_once_with("test-slug")

@@ -1,4 +1,4 @@
-from pydantic import field_validator
+from pydantic import Field, StrictBool, field_validator
 
 from src.schemas.base import SchemaBaseModel
 from src.schemas.report import ReportVisibility
@@ -21,6 +21,12 @@ class Prompt(SchemaBaseModel):
     overview: str
 
 
+class LLMGroupingOptions(SchemaBaseModel):
+    discovery_sample_size: int | None = Field(default=None, strict=True, ge=1)
+    assignment_batch_size: int | None = Field(default=None, strict=True, ge=1)
+    use_all_arguments: StrictBool | None = None
+
+
 class ReportInput(SchemaBaseModel):
     input: str  # レポートのID
     question: str  # レポートのタイトル
@@ -38,6 +44,7 @@ class ReportInput(SchemaBaseModel):
     # 分析方式。"hierarchical"=埋め込みベースの階層クラスタリング（既定）、
     # "llm_grouping"=LLM 直接グルーピング（LLM による group discovery + batch assignment）
     analysis_mode: str = "hierarchical"
+    llm_grouping: LLMGroupingOptions | None = None
 
     @field_validator("inputType")
     @classmethod
@@ -62,6 +69,9 @@ class ReportInput(SchemaBaseModel):
 
     # NOTE: team-mirai feature
     enable_source_link: bool = False  # ソースリンク機能を有効にするかどうか。有効にする場合はtrue
+    # 元コメント本文を公開レポート (hierarchical_result.json) に含めるかどうか。
+    # 入力データの引用・再頒布が許されている場合だけ true にする
+    enable_original_comments: bool = False
 
 
 class ReportVisibilityUpdate(SchemaBaseModel):
@@ -87,9 +97,11 @@ class ReportDuplicateOverrides(SchemaBaseModel):
     workers: int | None = None
     is_pubcom: bool | None = None
     enable_source_link: bool | None = None
+    enable_original_comments: bool | None = None
     is_embedded_at_local: bool | None = None
     local_llm_address: str | None = None
     prompt: PromptOverride | None = None
+    llm_grouping: LLMGroupingOptions | None = None
 
 
 class ReportDuplicateReuse(SchemaBaseModel):

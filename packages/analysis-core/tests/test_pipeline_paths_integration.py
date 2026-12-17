@@ -8,6 +8,7 @@ This is a regression test for bugs where:
 - update_status/update_progress didn't read _output_base_dir from config
 """
 
+import importlib
 import json
 import pickle
 import tempfile
@@ -138,8 +139,15 @@ class TestPipelinePathsIntegration:
             read_csv_calls.append(str(path))
             return original_read_csv(path, *args, **kwargs)
 
-        # Patch read_csv in the extraction module's namespace
-        with patch("analysis_core.steps.extraction.pl.read_csv", side_effect=tracking_read_csv):
+        # Patch read_csv in the extraction module's namespace, and mock the LLM call
+        # so the test never sends a request with a key from the developer's .env
+        with (
+            patch("analysis_core.steps.extraction.pl.read_csv", side_effect=tracking_read_csv),
+            patch(
+                "analysis_core.steps.extraction.request_to_chat_ai",
+                return_value=('{"extractedOpinionList": ["AI"]}', 1, 1, 2),
+            ) as mock_llm,
+        ):
             # Import after patching
             from analysis_core.steps.extraction import extraction
 
@@ -150,12 +158,10 @@ class TestPipelinePathsIntegration:
             with open(status_file, "w") as f:
                 json.dump(sample_config, f)
 
-            # The function will fail when trying to call LLM, but that's OK
-            # We just want to verify it reads from the correct path
-            try:
-                extraction(sample_config)
-            except Exception:
-                pass  # Expected - we're not mocking LLM
+            extraction(sample_config)
+
+        assert mock_llm.call_count == 3
+        assert (output_subdir / "args.csv").exists()
 
         # Verify input file was read from config path
         expected_input_path = f"{temp_dirs['input_dir']}/test_input.csv"
@@ -307,7 +313,6 @@ class TestOrchestratorPathsIntegration:
                 config=config,
                 output_base_dir=output_dir,
                 input_base_dir=input_dir,
-                steps=["extraction"],
             )
 
             # Verify paths are stored in orchestrator
@@ -454,7 +459,9 @@ class TestOrchestratorPathsIntegration:
             assert skipped_steps == [
                 "extraction",
                 "opinion_classification",
+                "opinion_stance",
                 "embedding",
+                "opinion_novelty",
                 "hierarchical_clustering",
                 "hierarchical_initial_labelling",
                 "hierarchical_merge_labelling",
@@ -473,8 +480,8 @@ class TestOrchestratorPathsIntegration:
 class TestVisualizationWorkflowIntegration:
     """The default CLI path (HTML enabled) must finish without extra config keys."""
 
-    def test_only_visualization_writes_report_without_report_dir(self, tmp_path):
-        """Re-running only the visualization step writes report.html without report_dir in config."""
+    @staticmethod
+    def _visualization_orchestrator(tmp_path, only="hierarchical_visualization", **config_options):
         from analysis_core.orchestrator import PipelineOrchestrator
 
         input_dir = tmp_path / "inputs"
@@ -508,20 +515,115 @@ class TestVisualizationWorkflowIntegration:
         )
         config_path = tmp_path / "demo.json"
         config_path.write_text(
-            json.dumps({"name": "demo", "input": "demo", "question": "q", "model": "gpt-4o-mini"}),
+            json.dumps({"name": "demo", "input": "demo", "question": "q", "model": "gpt-4o-mini", **config_options}),
             encoding="utf-8",
         )
 
         orchestrator = PipelineOrchestrator.from_config(
             config_path=config_path,
-            only="hierarchical_visualization",
+            only=only,
             skip_interaction=True,
             without_html=False,
             validate_api_keys_early=False,
             output_base_dir=output_dir,
             input_base_dir=input_dir,
         )
+        return orchestrator, output_dir
+
+    def test_only_visualization_writes_report_without_report_dir(self, tmp_path):
+        """Re-running only the visualization step writes report.html without report_dir in config."""
+        orchestrator, output_dir = self._visualization_orchestrator(tmp_path)
         result = orchestrator.run_default()
 
         assert result.success, result.error
         assert (output_dir / "demo" / "report.html").exists()
+
+    @pytest.mark.parametrize("analysis_mode", ["hierarchical", "llm_grouping"])
+    def test_html_options_reach_the_renderer_and_trigger_a_rerun(self, tmp_path, analysis_mode):
+        from analysis_core.core.orchestration import decide_what_to_run, get_specs_path_for_mode, load_specs
+
+        options = {
+            "report_html_title": "住民アンケート",
+            "report_url_pattern": "https://example.com/comments/{comment_id}",
+        }
+        orchestrator, output_dir = self._visualization_orchestrator(
+            tmp_path, analysis_mode=analysis_mode, hierarchical_visualization=options
+        )
+
+        result = orchestrator.run_default()
+        assert result.success, result.error
+        report_dir = output_dir / "demo"
+        html = (report_dir / "report.html").read_text(encoding="utf-8")
+        assert "<title>住民アンケート</title>" in html
+        assert 'href="https://example.com/comments/1"' in html
+
+        previous = json.loads((report_dir / "hierarchical_status.json").read_text(encoding="utf-8"))
+        specs = load_specs(get_specs_path_for_mode(analysis_mode))
+        visualization = next(spec for spec in specs if spec["step"] == "hierarchical_visualization")
+        saved_options = orchestrator.config["hierarchical_visualization"]
+        config = {"output_dir": "demo", "previous": previous, "hierarchical_visualization": saved_options}
+        assert not decide_what_to_run(config, previous, [visualization], output_dir)[0]["run"]
+        for option in options:
+            config["hierarchical_visualization"] = {**saved_options, option: None}
+            plan = decide_what_to_run(config, previous, [visualization], output_dir)
+            assert plan[0]["reason"] == f"some parameters changed: {option}"
+
+    def test_visualization_failure_fails_the_pipeline_and_keeps_old_report_intact(self, tmp_path, monkeypatch):
+        """HTML 出力ありで report.html を書けなければ、成功扱いにせず status も error にする。"""
+        viz_module = importlib.import_module("analysis_core.steps.hierarchical_visualization")
+
+        orchestrator, output_dir = self._visualization_orchestrator(tmp_path)
+        report_path = output_dir / "demo" / "report.html"
+        report_path.write_text("old report", encoding="utf-8")
+
+        def broken_build_html(*args, **kwargs):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(viz_module, "build_html", broken_build_html)
+        result = orchestrator.run_default()
+
+        assert not result.success
+        assert "disk full" in (result.error or "")
+        status = json.loads((output_dir / "demo" / "hierarchical_status.json").read_text(encoding="utf-8"))
+        assert status["status"] == "error"
+        assert "disk full" in status["error"]
+        assert report_path.read_text(encoding="utf-8") == "old report"
+
+    def test_visualization_write_failure_leaves_no_partial_report(self, tmp_path, monkeypatch):
+        """置き換えに失敗しても、古い report.html を書きかけで壊さず、一時ファイルも残さない。"""
+        viz_module = importlib.import_module("analysis_core.steps.hierarchical_visualization")
+
+        orchestrator, output_dir = self._visualization_orchestrator(tmp_path)
+        report_path = output_dir / "demo" / "report.html"
+        report_path.write_text("old report", encoding="utf-8")
+
+        real_replace = viz_module.os.replace
+
+        def broken_replace(src, dst):
+            # status ファイルの書き込みも os.replace を使うので、report.html だけを失敗させる
+            if str(dst).endswith("report.html"):
+                raise OSError("replace failed")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(viz_module.os, "replace", broken_replace)
+        result = orchestrator.run_default()
+
+        assert not result.success
+        assert report_path.read_text(encoding="utf-8") == "old report"
+        assert [p.name for p in (output_dir / "demo").iterdir() if p.name.endswith(".tmp")] == []
+
+
+@pytest.mark.parametrize(
+    "factory_path",
+    [
+        "analysis_core.workflows.hierarchical_default:create_hierarchical_workflow",
+        "analysis_core.workflows.llm_grouping_compatible:create_llm_grouping_workflow",
+    ],
+)
+def test_visualization_step_is_required_when_html_is_enabled(factory_path):
+    """HTML 出力ありのときの visualization の失敗を、optional として飲み込まない。--without-html は condition で飛ばす。"""
+    module_name, func_name = factory_path.split(":")
+    workflow = getattr(importlib.import_module(module_name), func_name)(include_visualization=True)
+    step = next(step for step in workflow.steps if step.id == "visualization")
+    assert step.optional is False
+    assert step.condition == "${not config.without_html}"

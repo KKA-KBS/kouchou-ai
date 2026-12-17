@@ -4,22 +4,31 @@ from __future__ import annotations
 
 import json
 import os
-import pickle
 from collections import Counter
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 
 import numpy as np
 import polars as pl
 from pydantic import BaseModel, Field
 
+from analysis_core.config import validate_clustering_seed
 from analysis_core.services.llm import request_to_chat_ai
+from analysis_core.services.timeouts import DEFAULT_REQUEST_TIMEOUT_SECONDS
+from analysis_core.steps._embeddings_io import load_embeddings_pickle, stack_embedding_rows
 from analysis_core.steps.hierarchical_clustering import (
+    MIN_ARGUMENTS_FOR_UMAP_FIT,
+    UMAP_N_COMPONENTS,
     _load_clustering_dependencies,
     calculate_recommended_cluster_nums,
+    compute_umap_embeddings,
 )
 
-LLM_GROUPING_TIMEOUT_SECONDS = 300
+# グループ発見・割当の LLM 呼び出しも、ほかの工程と同じく LLM_REQUEST_TIMEOUT_SECONDS に従う
+LLM_GROUPING_TIMEOUT_SECONDS = DEFAULT_REQUEST_TIMEOUT_SECONDS
 
+# hierarchical_aggregation が足す root（全体）クラスタの id。parent: "0" で参照されるので、グループの id には使えない
+_ROOT_CLUSTER_ID = "0"
 # 指定カテゴリ分類（supervised）で必ず用意する「その他」受け皿。
 # どのカテゴリにも当てはまらない意見を無理に押し込めないための catch-all。
 _OTHER_GROUP_ID = "other"
@@ -65,13 +74,22 @@ class GroupDefinition:
 
 def llm_grouping(config: dict) -> None:
     """Generate `hierarchical_clusters.csv` and `hierarchical_merge_labels.csv` via LLM grouping."""
+    llm_config = config["llm_grouping"]
+    random_seed = validate_clustering_seed(llm_config.get("random_seed"), "llm_grouping")
     dataset = config["output_dir"]
     output_base_dir = config.get("_output_base_dir", "outputs")
     args_df = pl.read_csv(f"{output_base_dir}/{dataset}/args.csv", columns=["arg-id", "argument"])
     arg_ids = args_df["arg-id"].to_list()
     arguments = args_df["argument"].to_list()
 
-    llm_config = config["llm_grouping"]
+    use_all_arguments = llm_config.get("use_all_arguments") is True
+    # 旧レポートの設定を書き戻す経路では未指定の件数が null になることがある。
+    discovery_sample_size = llm_config.get("discovery_sample_size")
+    if discovery_sample_size is None:
+        discovery_sample_size = 200
+    assignment_batch_size = llm_config.get("assignment_batch_size")
+    if assignment_batch_size is None:
+        assignment_batch_size = 25
     predefined_groups = _resolve_predefined_groups(llm_config)
     if predefined_groups is not None:
         # 指定カテゴリ分類（supervised）: 枠は人間が与え、割当だけ LLM に任せる。
@@ -83,7 +101,7 @@ def llm_grouping(config: dict) -> None:
             arguments=arguments,
             question=config.get("question", ""),
             group_count=group_count,
-            sample_size=llm_config.get("discovery_sample_size", 80),
+            sample_size=len(arguments) if use_all_arguments else discovery_sample_size,
             prompt=llm_config["discovery_prompt"],
             model=llm_config["model"],
             provider=config["provider"],
@@ -95,15 +113,17 @@ def llm_grouping(config: dict) -> None:
         arg_ids=arg_ids,
         arguments=arguments,
         groups=groups,
-        batch_size=llm_config.get("assignment_batch_size", 25),
+        batch_size=len(arguments) if use_all_arguments else assignment_batch_size,
         prompt=llm_config["assignment_prompt"],
         model=llm_config["model"],
         provider=config["provider"],
         local_llm_address=config.get("local_llm_address"),
         config=config,
         other_group_id=other_group_id,
+        workers=_resolve_workers(llm_config),
+        require_complete=use_all_arguments,
     )
-    points = _project_embeddings_to_xy(output_base_dir, dataset, arg_ids)
+    points = _project_embeddings_to_xy(output_base_dir, dataset, arg_ids, random_seed)
 
     clusters_path = f"{output_base_dir}/{dataset}/hierarchical_clusters.csv"
     merge_labels_path = f"{output_base_dir}/{dataset}/hierarchical_merge_labels.csv"
@@ -137,11 +157,19 @@ def _resolve_group_count(config: dict, argument_count: int) -> int:
     return calculate_recommended_cluster_nums(max(2, argument_count))[0]
 
 
+def _resolve_workers(llm_config: dict) -> int:
+    """割当の同時実行数。未指定・None（旧 config の書き戻しなど）は 1（直列）にする。"""
+    try:
+        return max(1, int(llm_config.get("workers") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
 def _resolve_predefined_groups(llm_config: dict) -> list[GroupDefinition] | None:
     """`predefined_groups` を正規化する。未指定（falsy）なら None（＝自動グルーピング）。
 
     各要素は ``{"id"?, "label", "description"?}`` の dict、または label 文字列。
-    label 必須・id 重複不可。「その他」受け皿はここでは足さない（_ensure_other_group の責務）。
+    label 必須・id 重複不可。id "0" は結果の root（全体）と衝突するので使えない。空白だけの id は未指定扱い。「その他」受け皿はここでは足さない（_ensure_other_group の責務）。
     """
     raw_groups = llm_config.get("predefined_groups")
     if not raw_groups:
@@ -164,7 +192,12 @@ def _resolve_predefined_groups(llm_config: dict) -> list[GroupDefinition] | None
         if not label:
             raise ValueError("predefined_groups: each category requires a non-empty label")
 
-        group_id = str(raw_id).strip() if raw_id not in (None, "") else f"g{index}"
+        # 空白だけの id は未指定と同じ扱い（strip して空文字の id にしない）
+        group_id = (str(raw_id).strip() if raw_id is not None else "") or f"g{index}"
+        if group_id == _ROOT_CLUSTER_ID:
+            raise ValueError(
+                f"predefined_groups: group id '{_ROOT_CLUSTER_ID}' is reserved for the root cluster (all opinions)"
+            )
         if group_id in seen_ids:
             raise ValueError(f"predefined_groups: duplicate group id '{group_id}'")
         seen_ids.add(group_id)
@@ -222,7 +255,7 @@ def _discover_groups(
         provider=provider,
         json_schema=GroupDiscoveryResponse,
         local_llm_address=local_llm_address,
-        user_api_key=os.getenv("USER_API_KEY"),
+        user_api_key=config.get("user_api_key") or os.getenv("USER_API_KEY"),
         timeout_seconds=LLM_GROUPING_TIMEOUT_SECONDS,
     )
     _accumulate_token_usage(config, token_input, token_output, token_total)
@@ -255,8 +288,20 @@ def _assign_groups(
     local_llm_address: str | None,
     config: dict,
     other_group_id: str | None = None,
+    workers: int = 1,
+    require_complete: bool = False,
 ) -> dict[str, str]:
-    assignments: dict[str, str] = {}
+    """意見を batch_size 件ずつのバッチに分け、各バッチの割当を LLM に問い合わせる。
+
+    バッチは最大 workers 本を同時に呼ぶ。結果はバッチの順に集めるので、返す dict の順序と
+    arg_id → group_id の対応は直列で呼んだ場合と変わらない。トークン数の加算も呼び出し元の
+    スレッドで行う。
+
+    失敗は完了順に検知する。どれかのバッチが失敗した時点で、まだ始まっていないバッチは取り消して
+    送らない（先頭側のバッチが遅れていても、その完了を待たずに止める）。ただし、その時点で実行中の
+    呼び出しは止められないので、それらが終わるのを待ってから例外を伝える（最長で LLM 呼び出しの
+    タイムアウトと再試行の分）。送って成功したバッチのトークン数は、失敗した場合も計上する。
+    """
     allowed_group_ids = {group.group_id for group in groups}
     group_text = "\n".join(f"- {group.group_id}: {group.label}\n  {group.description}" for group in groups)
 
@@ -270,10 +315,7 @@ def _assign_groups(
             f"『{other_label}』({other_group_id}) に割り当ててください。\n"
         )
 
-    safe_batch_size = max(1, batch_size)
-    for start in range(0, len(arg_ids), safe_batch_size):
-        batch_ids = arg_ids[start : start + safe_batch_size]
-        batch_arguments = arguments[start : start + safe_batch_size]
+    def assign_batch(batch_ids: list[str], batch_arguments: list[str]) -> tuple[dict, int, int, int]:
         batch_lines = "\n".join(
             f"- {arg_id}: {argument}" for arg_id, argument in zip(batch_ids, batch_arguments, strict=True)
         )
@@ -294,30 +336,83 @@ def _assign_groups(
             provider=provider,
             json_schema=GroupAssignmentResponse,
             local_llm_address=local_llm_address,
-            user_api_key=os.getenv("USER_API_KEY"),
+            user_api_key=config.get("user_api_key") or os.getenv("USER_API_KEY"),
             timeout_seconds=LLM_GROUPING_TIMEOUT_SECONDS,
         )
-        _accumulate_token_usage(config, token_input, token_output, token_total)
         response_json = json.loads(response_text) if isinstance(response_text, str) else response_text
+        raw_assignments = response_json.get("assignments", [])
         batch_assignments = {
             assignment.get("arg_id"): assignment.get("group_id")
-            for assignment in response_json.get("assignments", [])
+            for assignment in raw_assignments
             if assignment.get("arg_id")
         }
+        if require_complete and (
+            len(raw_assignments) != len(batch_ids)
+            or batch_assignments.keys() != set(batch_ids)
+            or not allowed_group_ids.issuperset(batch_assignments.values())
+        ):
+            raise ValueError(
+                "全件一括の割り当て結果が不完全です。モデルの出力上限を確認するか、件数を指定して再実行してください。"
+            )
+        return batch_assignments, token_input, token_output, token_total
 
+    safe_batch_size = max(1, batch_size)
+    batches = [
+        (arg_ids[start : start + safe_batch_size], arguments[start : start + safe_batch_size])
+        for start in range(0, len(arg_ids), safe_batch_size)
+    ]
+    if not batches:
+        return {}
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(batches)))) as executor:
+        futures = [executor.submit(assign_batch, batch_ids, batch_arguments) for batch_ids, batch_arguments in batches]
+        try:
+            # 完了順に失敗を見る。バッチ順に result() を待つと、先頭のバッチが遅い間に
+            # 後ろのバッチの失敗に気づけず、残りのバッチを送り続けてしまう。
+            _, not_done = wait(futures, return_when=FIRST_EXCEPTION)
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+        # 失敗があれば、まだ始まっていないバッチは送らない（課金と待ち時間を増やさない）
+        for future in not_done:
+            future.cancel()
+    # with を抜けた時点で、実行中だった呼び出しも終わっている
+
+    failure: BaseException | None = None
+    results: list[tuple[dict, int, int, int] | None] = []
+    for future in futures:
+        if future.cancelled():
+            results.append(None)
+            continue
+        error = future.exception()
+        if error is not None:
+            failure = failure or error
+            results.append(None)
+            continue
+        batch_result = future.result()
+        # 送って成功したバッチは課金されているので、失敗した場合も計上する
+        _accumulate_token_usage(config, *batch_result[1:])
+        results.append(batch_result)
+    if failure is not None:
+        raise failure
+
+    assignments: dict[str, str] = {}
+    for (batch_ids, _), batch_result in zip(batches, results, strict=True):
+        batch_assignments = batch_result[0]
         for arg_id in batch_ids:
             group_id = batch_assignments.get(arg_id, fallback_group_id)
             if group_id not in allowed_group_ids:
                 group_id = fallback_group_id
             assignments[arg_id] = group_id
-
     return assignments
 
 
-def _project_embeddings_to_xy(output_base_dir: str, dataset: str, arg_ids: list[str]) -> np.ndarray:
+def _project_embeddings_to_xy(
+    output_base_dir: str, dataset: str, arg_ids: list[str], random_seed: int | None = None
+) -> np.ndarray:
     UMAP, _, _ = _load_clustering_dependencies()
-    with open(f"{output_base_dir}/{dataset}/embeddings.pkl", "rb") as f:
-        embeddings_data = pickle.load(f)
+    embeddings_data = load_embeddings_pickle(f"{output_base_dir}/{dataset}/embeddings.pkl")
 
     if isinstance(embeddings_data, list):
         embed_by_id = {}
@@ -328,22 +423,37 @@ def _project_embeddings_to_xy(output_base_dir: str, dataset: str, arg_ids: list[
             if item_arg_id is None:
                 continue
             embed_by_id[item_arg_id] = item["embedding"]
+        item = None  # ループ変数が最後の要素（の埋め込み）を参照し続けないようにする
 
         missing_arg_ids = [arg_id for arg_id in arg_ids if arg_id not in embed_by_id]
         if missing_arg_ids:
             raise ValueError(f"Missing embeddings for arg ids: {missing_arg_ids}")
 
-        embeddings_array = np.asarray([embed_by_id[arg_id] for arg_id in arg_ids])
+        embeddings_array = stack_embedding_rows([embed_by_id[arg_id] for arg_id in arg_ids])
+        del embed_by_id
     else:
-        embeddings_array = np.asarray(embeddings_data["embedding"].values.tolist())
+        embeddings_array = stack_embedding_rows(embeddings_data["embedding"].values.tolist())
+    # 読み込んだ list / dict を UMAP の前に解放する（hierarchical_clustering と同じ理由）
+    del embeddings_data
 
     n_samples = embeddings_array.shape[0]
-    n_neighbors = max(2, min(15, n_samples - 1)) if n_samples > 1 else 1
     if n_samples < 2:
-        return np.zeros((n_samples, 2))
+        return np.zeros((n_samples, UMAP_N_COMPONENTS))
+    if n_samples < MIN_ARGUMENTS_FOR_UMAP_FIT:
+        # 2〜3 件では UMAP の fit がライブラリ内部のエラーで落ちる。グループの割当はもう済んでいて、
+        # 座標は散布図の表示に使うだけなので、点が重ならないよう円周上に並べる
+        angles = 2 * np.pi * np.arange(n_samples) / n_samples
+        return np.column_stack([np.cos(angles), np.sin(angles)])
 
-    umap_model = UMAP(n_components=2, n_neighbors=n_neighbors)
-    return umap_model.fit_transform(embeddings_array)
+    n_neighbors = max(2, min(15, n_samples - 1))
+    points, _, _ = compute_umap_embeddings(
+        embeddings_array,
+        n_neighbors=n_neighbors,
+        n_components=UMAP_N_COMPONENTS,
+        umap_factory=UMAP,
+        random_seed=random_seed,
+    )
+    return points
 
 
 def _write_merge_labels(path: str, groups: list[GroupDefinition], assignments: dict[str, str]) -> None:

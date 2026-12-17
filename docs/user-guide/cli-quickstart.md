@@ -2,10 +2,12 @@
 
 このガイドでは、`kouchou-ai-analysis-core` パッケージを使用してCSVファイルのコメントを分析する手順を説明します。
 
+AIエージェントにCSVの準備から根拠つきの報告まで任せる場合は、[広聴AI CLIのSkill](https://github.com/digitaldemocracy2030/kouchou-ai/blob/main/skills/kouchou-ai-analyze/SKILL.md)をエージェントに読み込ませてください。動作確認用の架空CSVも同梱しています。
+
 ## 前提条件
 
 - Python 3.12 以上
-- OpenAI API キー
+- OpenAI API キー（ChatGPT Plus とは別に API の課金設定が必要です。[APIの課金と429エラー](../self-hosting/api-billing-and-rate-limits.md)を参照）
 
 ## 1. インストール
 
@@ -77,12 +79,14 @@ comment-id,comment-body,source
 | `question` | 分析の問い（概要生成に使用） |
 | `input` | CSVファイル名（拡張子なし、`inputs/` からの相対パス） |
 | `model` | 使用するLLMモデル（`gpt-4o-mini`, `gpt-4o` など） |
-| `provider` | LLMプロバイダー（`openai`, `azure`, `gemini`, `local`） |
+| `provider` | LLMプロバイダー（`openai`, `azure`, `gemini`, `openrouter`, `local`） |
 | `is_embedded_at_local` | ローカルでエンベディングを行うか |
 | `embedding.model` | 埋め込みモデル。チャット用の `model` とは独立に指定でき、省略時は `text-embedding-3-small`。`provider` が `openai` の場合は `text-embedding-3-small` / `text-embedding-3-large` が選択可能（`gemini` は自動的に `gemini-embedding-001` に解決、`is_embedded_at_local: true` ではローカル埋め込みを使用） |
 | `extraction.workers` | 並列処理数 |
-| `extraction.limit` | 処理するコメント数の上限 |
+| `extraction.limit` | 処理するコメント数の上限。空のコメントを除いた先頭からこの件数だけを分析し、超えた分は分析しない（警告を出す）。省略時は 1000。全件を分析するにはコメント数以上の値を指定する |
 | `hierarchical_clustering.cluster_nums` | 階層クラスタリングの各レベルのクラスター数。省略時は extraction 後の argument 数からおすすめ値を自動計算 |
+| `hierarchical_clustering.random_seed` | UMAP の学習と KMeans の乱数シード。省略または `null` でシードを固定せずに実行 |
+| `llm_grouping.random_seed` | LLM 直接グルーピングの散布図に使う UMAP の乱数シード |
 
 ## 4. 環境変数の設定
 
@@ -96,6 +100,12 @@ export OPENAI_API_KEY="sk-your-api-key-here"
 
 ```
 OPENAI_API_KEY=sk-your-api-key-here
+```
+
+`provider` を `openrouter` にする場合は、`OPENAI_API_KEY` の代わりに `OPENROUTER_API_KEY` を設定します。OpenRouter には埋め込みの API がないので、`config.json` で `"is_embedded_at_local": true` も指定します（指定しないと開始時にエラーになります）。`model` は OpenRouter のモデル ID（`author/slug` の形。例: `"model": "openai/gpt-4o-mini"`）で書きます。上の例の `gpt-4o-mini` のままでは、名前を変換せずに送るので OpenRouter に受け付けられません。
+
+```
+OPENROUTER_API_KEY=sk-or-your-api-key-here
 ```
 
 ## 5. 分析の実行
@@ -208,7 +218,18 @@ open outputs/config/report.html  # macOS
 # xdg-open outputs/config/report.html  # Linux
 ```
 
-`config.json` に `"report_url_pattern"` を指定すると、各点クリックで元コメントの URL を開けます（例: `"report_url_pattern": "https://example.com/comments/{comment_id}"`）。
+`config.json` の `hierarchical_visualization` に出典 URL のテンプレートと HTML のタブタイトルを任意で設定できます。
+
+```json
+{
+  "hierarchical_visualization": {
+    "report_url_pattern": "https://example.com/comments/{comment_id}",
+    "report_html_title": "住民アンケートの分析結果"
+  }
+}
+```
+
+`report_url_pattern` を指定すると、個別の URL がない意見には `{comment_id}` を差し込んだ出典リンクが付き、散布図の点から開けます。`report_html_title` を省略するとレポート名を使います。設定を変更して CLI を再実行すると HTML が更新されます。
 
 `report.html` は CLI の補助出力であり、Web 配信やストレージ同期の canonical artifact ではありません。プロダクトの viewer は `hierarchical_result.json` を入力として描画します。
 
@@ -223,10 +244,10 @@ cat outputs/config/hierarchical_overview.txt
 ```python
 import json
 
-with open('outputs/config/hierarchical_result.json') as f:
+with open('outputs/config/hierarchical_result.json', encoding='utf-8') as f:
     data = json.load(f)
 
-print(f"クラスター数: {len(data['clusters'])}")
+print(f"第1階層のクラスター数: {sum(1 for c in data['clusters'] if c['level'] == 1)}")
 print(f"コメント数: {data['comment_num']}")
 print(f"要約: {data['overview']}")
 ```
@@ -242,7 +263,7 @@ kouchou-analyze --help
 | `--config`, `-c` | 設定ファイルのパス（必須） |
 | `--dry-run` | cheap preflight 後に実行計画を表示して終了 |
 | `--validate-config` | config の構造だけ検証して終了 |
-| `--validate-input` | 解決された input CSV の存在と必須カラムを検証して終了 |
+| `--validate-input` | 入力 CSV の存在、必須カラム、有効な意見分類・スコアとの属性名の衝突を検証して終了 |
 | `--force`, `-f` | 全ステップを強制再実行 |
 | `--only`, `-o` | 特定のステップのみ実行 |
 | `--without-html` | HTML生成をスキップ |
@@ -253,7 +274,7 @@ kouchou-analyze --help
 
 ### `Unknown provider: None`
 
-設定ファイルに `"provider": "openai"` を追加してください。
+古い版の analysis-core で、`provider` を書いていない（または `null` の）設定ファイルを使うと出ます。現在の版では `provider` を省略すると `openai` として扱います。古い版を使う場合は、設定ファイルに `"provider": "openai"` を追加してください。
 
 ### `'is_embedded_at_local'` エラー
 
@@ -261,25 +282,67 @@ kouchou-analyze --help
 
 ### `Job already running`
 
-前回の実行が中断された場合、ロックファイルが残っています：
-
-```bash
-rm -rf outputs/config
+```
+Job already running and locked. Try again in 5 minutes.
 ```
 
-### API レート制限
+このエラーは、出力先（`outputs/<設定ファイル名>/`。`--output-dir` を指定した場合はその下）の `hierarchical_status.json` で `status` が `running` のままになっていて、ロックの期限（`lock_until`）がまだ切れていないときに出ます。ロックの期限は、実行の進み具合が記録されるたびに「その時点から 5 分後」へ延びます。Ctrl+C で止めた場合は通常、中断として記録されるため、このエラーにはなりません。強制終了（`kill -9` や端末・コンテナの終了など）の直後か、別のプロセスが同じ設定で実際に実行中のときに出ます。
 
-`extraction.workers` を小さくしてください（例: `1`）。
+次の順に対処してください。
+
+1. 別の端末などで、同じ設定の分析が動いていないか確認します。動いている場合は、終わるまで待ちます。
+2. 動いていなければ、最後の記録から 5 分待って同じコマンドを再実行します。完了済みのステップ（抽出・埋め込みなど）はそのまま再利用され、続きから実行されます（`--dry-run` で `[SKIP] extraction: nothing changed` のように確認できます）。
+3. すぐに再開したい場合は、別のプロセスが動いていないことを確かめたうえで、`hierarchical_status.json` の `"status": "running"` を `"status": "error"` に書き換えてから再実行します。
+
+出力ディレクトリや `hierarchical_status.json` は削除しないでください。完了済みステップの記録が消えるため抽出から全件やり直しになり、抽出・埋め込みの API 料金がもう一度かかります。前回の結果も失われます。最初からすべてやり直したい場合は、ロックが切れてから `--force` を付けて実行してください（この場合も API 料金がもう一度かかります）。
+
+### API レート制限（429）
+
+429 エラーには、残高不足（`insufficient_quota`。エラー文に `You exceeded your current quota` を含む）と、レート制限（`Rate limit reached for ...`）の 2 種類があります。見分け方と対処の詳細は[APIの課金と429エラー](../self-hosting/api-billing-and-rate-limits.md)を参照してください。
+
+- **残高不足**: 自動では直りません。OpenAI Platform の Billing で残高と利用上限（usage limit）の両方を確認し、残高が無ければクレジットを購入、上限に達していれば上限を見直してから再実行してください。
+- **レート制限（チャット要求）**: 2026-10-27 以降の `main`（analysis-core 0.2.0 より後）では、抽出・意見分類・ラベル生成・要約のチャット要求が 429 を受けると待って送り直し、同時に送る数も自動で下げるので、多くの場合は何もしなくても完走します。各工程の `workers` は同時に送る数の「上限」として扱われます。それでも 429 が続く場合や、それ以前の版を使っている場合は、失敗した工程の `workers` を小さくしてください（例: `1`）。設定は工程ごとに分かれていて、抽出は `extraction.workers`、意見分類は `opinion_classification.workers`、ラベル生成は `hierarchical_initial_labelling.workers` / `hierarchical_merge_labelling.workers`、LLM grouping は `llm_grouping.workers` です（`extraction.workers` を下げても他の工程には効きません）。完了済みのステップは再利用されるので、上の `Job already running` の項と同様に続きから再実行できます。
+- **レート制限（埋め込み）**: 埋め込み（`embedding` ステップ）の要求はこの自動調整の対象外で、SDK の短い再試行だけです。429 で失敗した場合は時間をおいて再実行してください（完了済みの抽出は再利用されます）。`is_embedded_at_local: true` でローカル埋め込みに切り替えると、外部 API のレート制限を受けません。
 
 ## 9. 発展的な使い方
+
+### 保存済みの埋め込みでクラスタリングを比較する
+
+同じ意見と埋め込みからクラスタ数などの設定差を比較するときは、CLI の設定ファイルで乱数シードを指定できます。`hierarchical_clustering.random_seed` は UMAP の学習と KMeans に効きます。`analysis_mode` が `llm_grouping` の場合は `llm_grouping.random_seed` を使います。この場合の対象は散布図の UMAP 座標です。LLM による抽出・割り当て・ラベル生成の結果には揺れが残ります。
+
+設定ファイルを次のように書きます。
+
+```json
+{
+  "input": "my-comments",
+  "question": "住みやすい街にするには？",
+  "hierarchical_clustering": {
+    "cluster_nums": [3, 9],
+    "random_seed": 42
+  }
+}
+```
+
+- シードは 0 以上 4,294,967,295 以下の整数です。省略または `null` の場合は UMAP の並列実行を使えます。シードを指定すると UMAP の学習はシングルスレッドになり、時間がかかることがあります。
+- シードの変更や解除で対象の工程が再実行されます。LLM 直接グルーピングでは、座標の再計算とともに LLM によるグループ割り当ても実行されます。
+- 同じ入力順の `args.csv` と `embeddings.pkl` を使います。`--reuse-from` で既存の出力を参照し、`--dry-run` で抽出と埋め込みが `SKIP` になることを確認してください。参照元には `relations.csv` と `hierarchical_status.json` も必要です。
+- 座標とクラスタ ID を直接比較するには、別名の設定ファイルでクラスタリングだけ実行し、出力先の `hierarchical_clusters.csv` を `arg-id` ごとに照合します。
+
+```bash
+kouchou-analyze --config comparison.json --reuse-from baseline --only hierarchical_clustering
+```
+
+- 出力の `hierarchical_status.json` の `completed_jobs` に、実行した工程の `params.random_seed` が残ります。比較時には設定ファイル、参照元の成果物、analysis-core のリリース版またはコミット、Python・OS・CPU と依存ライブラリの版（`python -m pip freeze`）も控えてください。異なる実行環境では、同じシードでも結果が変わる場合があります。
+- `reuse_umap_model` を同時に指定すると、投影は保存済みモデルの設定で行い、このシードは KMeans に適用します。異なるデータを同じ座標平面に並べるときは、次の節のモデル再利用を使います。
 
 ### UMAP 平面を使い回す（別レポートと同じ散布図座標にそろえる）
 
 散布図の点の配置は UMAP による次元圧縮で決まりますが、UMAP は確率的なため、**同じデータでも実行するたびに平面（軸・配置）が変わります**。そのため「先月のデータと今月のデータを同じ平面に並べて変化を見る」といった比較がしにくくなります。
 
-分析を実行すると、使用した UMAP モデルが各レポートの出力先に `outputs/<レポート名>/umap_model.pkl` として保存されます。新しいレポートを作るときに既存レポートのモデルを指定すると、UMAP を学習し直さず（`fit_transform` ではなく）既存の平面へ `transform` で投影するため、**同じ座標平面上に別データを並べられます**。
+CLI で分析を実行すると、使用した UMAP モデルが各レポートの出力先に `outputs/<レポート名>/umap_model.pkl` として保存されます（`hierarchical_clustering.save_umap_model` が `false` のときは保存しません。後述）。新しいレポートを作るときに既存レポートのモデルを指定すると、UMAP を学習し直さず（`fit_transform` ではなく）既存の平面へ `transform` で投影するため、**同じ座標平面上に別データを並べられます**。
 
 > この機能は現状 CLI 専用です。WebUI（管理画面）からは提供していません。
+> 管理画面で作成・複製したレポートは、既定で `save_umap_model: false` で実行されるため `umap_model.pkl` が無く、投影元には使えません（複製元の config ファイルに `save_umap_model: true` を明示していた場合だけは、複製でもその値を引き継いで保存します）。投影元にするレポートは CLI で作成してください。
 
 `hierarchical_clustering.reuse_umap_model` に、使い回したい既存レポートを指定します。
 
@@ -288,13 +351,14 @@ rm -rf outputs/config
   "input": "report_october",
   "question": "10月のデータ",
   "hierarchical_clustering": {
-    "cluster_nums": [3, 6],
     "reuse_umap_model": "report_september"
   }
 }
 ```
 
-指定できる値（上から順に探索し、最初に見つかったファイルを使います）:
+`cluster_nums` は省略できます。省略した場合は「3. 設定ファイルの作成」と同じく、このレポートの argument 数からおすすめ値が自動計算されます（元レポートのクラスタ数は引き継ぎません）。元レポートと粒度をそろえたいときだけ明示してください。
+
+`reuse_umap_model` には、次のいずれか 1 つの書き方で文字列を指定します。絶対パスはそのまま使います。レポート名・相対パスの場合は `outputs/<値>`、`outputs/<値>/umap_model.pkl` の順に探し、最初に見つかったファイルを使います:
 
 | 書き方 | 解決されるパス | 用途 |
 |--------|----------------|------|
@@ -307,12 +371,32 @@ rm -rf outputs/config
 - **元レポートと同じ埋め込みモデル**（`embedding.model`）で生成した埋め込みが必要です。次元が一致しないとエラーで停止します。
 - 指定した `umap_model.pkl` が見つからない場合は、黙って新しい平面を学習し直すのではなく、エラーで停止します（指定ミスに気づけるようにするため）。
 - このレポート自身のモデルも `outputs/<レポート名>/umap_model.pkl` に保存されるため、さらに別のレポートの投影元として再利用できます。
+- `"save_umap_model": false` を指定すると、このレポートの `umap_model.pkl` を保存しません（前回の実行で残ったものも削除します）。モデルには入力の埋め込みの写しが入り、件数に比例して大きくなる（数万件で GB 単位）ので、投影元に使わないレポートで容量を抑えたいときに指定します。
+- 後から `save_umap_model` を `true` に戻しても、それだけでは clustering は再実行されず、モデルは作られません。`-f` や `--only hierarchical_clustering` で作り直すと UMAP を学習し直すので、平面は元のレポートの散布図とは別のものになります。投影元にしたいレポートは、最初から保存する設定で作ってください。
 
 実行は通常どおりです:
 
 ```bash
 kouchou-analyze --config report_october.json
 ```
+
+### LLM 直接グルーピングで使う意見の件数を変える
+
+`analysis_mode` を `llm_grouping` にし、`llm_grouping.discovery_sample_size` と `llm_grouping.assignment_batch_size` を指定します。前者は分類枠を作るサンプルの最大件数（既定 200）、後者は割り当て 1 回の最大件数（既定 25）です。いずれも、元のコメントから抽出された意見を数えます。 以前の80件で再実行する場合は `discovery_sample_size` に `80` を指定してください。
+
+```json
+{
+  "analysis_mode": "llm_grouping",
+  "llm_grouping": {
+    "discovery_sample_size": 300,
+    "assignment_batch_size": 25
+  }
+}
+```
+
+`llm_grouping.use_all_arguments` を `true` にすると、分類枠の発見と割り当てにそれぞれ全件を 1 回のリクエストで渡します。指定カテゴリ分類では割り当てだけを行います。CSV 全体を抽出対象にするには、`extraction.limit` をコメント件数以上に設定してください。モデルの入力・出力上限を超える場合は、グルーピングを件数指定に戻して実行してください。
+
+Web 版では、レポート作成画面の AI 設定で「分析方式」から「LLM直接グルーピング」を選ぶと、同じ件数設定と「全件を一度に読む（Long Context）」が表示されます。
 
 ### 所与の分類枠へ意見を分類する（指定カテゴリ分類 / LLM grouping）
 
@@ -333,7 +417,7 @@ kouchou-analyze --config report_october.json
 }
 ```
 
-- 各カテゴリは `label`（必須）と `description`（任意だが推奨。割当精度が上がります）を持ちます。`id` を省略すると `g1`, `g2`, … が自動採番されます。
+- 各カテゴリは `label`（必須）と `description`（任意だが推奨。割当精度が上がります）を持ちます。`id` を省略すると `g1`, `g2`, … が自動採番されます。`id` に `"0"` は使えません（結果の「全体」の id と重なるため）。
 - **「その他」カテゴリは必ず自動で追加されます**（指定不要・削除不可）。どのカテゴリにも明確に当てはまらない意見は、無理に押し込めず「その他」に分類されます。「その他」に多くの意見が集まる場合は、分類枠に過不足があるサインです。
 - ラベルを変えたい場合は `llm_grouping.other_group_label`（既定 `"その他"`）で指定できます。自分で同名または `id: "other"` のカテゴリを定義した場合は、それが受け皿として使われ二重には追加されません。
 - 散布図の座標は従来どおり埋め込みから計算されるため、ビューアはそのまま利用できます。
@@ -378,6 +462,41 @@ kouchou-analyze --config report_october.json
 
 出力は `opinion_classifications.csv`（意見ごとの `yes` / `no`）と `opinion_classification_summary.json`（件数と比率）です。比率はLLMの判定に基づく、定義に対する割合であり、人手で検証したものではありません。
 
+ラベルは自分で定義することもできます（例: 「安全上確認すべき指摘」「業務の課題」「解決策・アイデア」）。`labels` に `id`・`name`・`includes`（任意で `excludes`）を持つオブジェクトを書くと、その定義からプロンプトを組み立てます。通常の分析はそのまま残り、ビューアの属性フィルタで各ラベルの yes / no を指定して絞り込めます。書き方は [意見の分類ラベル — ラベルを自分で定義する](../development/opinion-classification.md#user-defined-labels) を参照してください。
+
+```json
+{
+  "opinion_classification": {
+    "enabled": true,
+    "labels": [
+      { "id": "problem", "name": "業務の課題", "includes": "困っていること・うまくいっていないことを述べているもの" },
+      { "id": "solution", "name": "解決策・アイデア", "includes": "課題への対応策や、こうするとよいという提案を述べているもの" }
+    ]
+  }
+}
+```
+
+### 意見ごとに賛否スコア・新規性スコアを付ける（任意）
+
+意見 1 件ごとに数値の属性を足す任意ステップが 2 つあります。どちらも既定では無効で、有効にすると `hierarchical_result.json` の `arguments[].attributes` に数値が入り、公開ビューアの属性フィルタで範囲を指定して絞り込めます（「賛成の意見だけ」「珍しい意見の候補だけ」など）。詳細は [意見ごとのスコア](../development/opinion-scores.md) を参照してください。
+
+```json
+{
+  "opinion_stance": {
+    "enabled": true,
+    "workers": 3,
+    "target": "市内に新しい図書館を建設する計画"
+  },
+  "opinion_novelty": {
+    "enabled": true,
+    "method": "knn_distance",
+    "k": 10
+  }
+}
+```
+
+`opinion_stance` は意見 1 件につき LLM 呼び出しが 1 回増えます（対象 `target` を省略するとレポートの `question` に対する賛否）。`opinion_novelty` は LLM を使わず、埋め込みから「他の意見からの遠さ」の順位（0.0〜1.0）を計算します。
+
 ### 特定の属性値を非表示にする
 
 ```json
@@ -393,10 +512,24 @@ kouchou-analyze --config report_october.json
 
 ### Azure OpenAI を使用する
 
+チャット用の環境変数が必要です。埋め込みも Azure で行う場合（`"is_embedded_at_local": false`）は、埋め込み用も必要です。どちらも `AZURE_OPENAI_*` ではありません。
+
 ```bash
-export AZURE_OPENAI_API_KEY="your-key"
-export AZURE_OPENAI_ENDPOINT="https://your-resource.openai.azure.com/"
-export AZURE_OPENAI_DEPLOYMENT="your-deployment-name"
+# チャット（意見の抽出・ラベル付け・要約）
+export AZURE_CHATCOMPLETION_ENDPOINT="https://your-resource.openai.azure.com"
+export AZURE_CHATCOMPLETION_DEPLOYMENT_NAME="your-chat-deployment-name"
+export AZURE_CHATCOMPLETION_VERSION="2024-10-21"
+export AZURE_CHATCOMPLETION_API_KEY="your-key"
+# 推論モデル（o 系 / GPT-5,6 系）をモデル名と違うデプロイ名で使う場合は、実モデル ID も設定する
+# （推論モデルには temperature を送らないため。実モデル名とデプロイ名のどちらかが推論モデル名なら推論とみなす。
+#   表示名ではなく gpt-5-mini のようなモデル ID を入れる。名前によらず指定するなら AZURE_CHATCOMPLETION_REASONING=true / false）
+# export AZURE_CHATCOMPLETION_MODEL_NAME="gpt-5-mini"
+
+# 埋め込み（"is_embedded_at_local": true なら不要）
+export AZURE_EMBEDDING_ENDPOINT="https://your-resource.openai.azure.com"
+export AZURE_EMBEDDING_DEPLOYMENT_NAME="your-embedding-deployment-name"
+export AZURE_EMBEDDING_VERSION="2023-05-15"
+export AZURE_EMBEDDING_API_KEY="your-key"
 ```
 
 ```json
@@ -406,17 +539,19 @@ export AZURE_OPENAI_DEPLOYMENT="your-deployment-name"
 }
 ```
 
+Azure では、実際に使うモデルは `model` ではなく、環境変数のデプロイ名で決まります。
+
 ### Gemini を使用する
 
 ```bash
 pip install 'kouchou-ai-analysis-core[gemini,embeddings,clustering]'
-export GOOGLE_API_KEY="your-key"
+export GEMINI_API_KEY="your-key"
 ```
 
 ```json
 {
   "provider": "gemini",
-  "model": "gemini-1.5-flash"
+  "model": "gemini-2.5-flash"
 }
 ```
 
@@ -434,13 +569,13 @@ export GOOGLE_API_KEY="your-key"
 import json
 import matplotlib.pyplot as plt
 
-with open('outputs/config/hierarchical_result.json') as f:
+with open('outputs/config/hierarchical_result.json', encoding='utf-8') as f:
     data = json.load(f)
 
-# クラスターごとの意見数を棒グラフで表示
-clusters = [c for c in data['clusters'] if c.get('level') == 1]
-labels = [c['label'][:20] + '...' for c in clusters]
-counts = [len(c.get('arguments', [])) for c in clusters]
+# クラスターごとの意見数を棒グラフで表示（意見数は value に入っている）
+clusters = [c for c in data['clusters'] if c['level'] == 1]
+labels = [c['label'][:20] + '...' if len(c['label']) > 20 else c['label'] for c in clusters]
+counts = [c['value'] for c in clusters]
 
 plt.figure(figsize=(10, 6))
 plt.barh(labels, counts)

@@ -13,25 +13,33 @@ HASH_DIR := .env-hashes
 ENV_HASH_FILE := $(HASH_DIR)/.env.hash
 AZURE_ENV_HASH_FILE := $(HASH_DIR)/.env.azure.hash
 
+# ハッシュ計算のコマンド。sha256sum が無い環境（macOS など）では shasum -a 256 を使う。
+# どちらも出力は「ハッシュ  ファイル名」形式なので、cut -d' ' -f1 で同じ値になる
+SHA256_CMD := $(shell if command -v sha256sum >/dev/null 2>&1; then echo sha256sum; elif command -v shasum >/dev/null 2>&1; then echo "shasum -a 256"; fi)
+
+# ハッシュ計算のコマンドが無ければ、空のハッシュで比較・保存しないように止める
+define require_sha256
+if [ -z "$(SHA256_CMD)" ]; then \
+	echo "sha256sum も shasum も見つかりません。どちらかをインストールしてください。" >&2; \
+	exit 1; \
+fi
+endef
+
+# $(call env_hash,<file>): ファイルの SHA-256 ハッシュを出力するシェル式
+env_hash = $$($(SHA256_CMD) $(1) | cut -d' ' -f1)
+
 define check_env_changes
+$(require_sha256); \
 changed=false; \
 if [ -f .env ]; then \
-	if command -v sha256sum >/dev/null 2>&1; then \
-		current_hash=$$(sha256sum .env | cut -d' ' -f1); \
-	else \
-		current_hash=$$(shasum -a 256 .env | cut -d' ' -f1); \
-	fi; \
+	current_hash=$(call env_hash,.env); \
 	stored_hash=$$([ -f $(ENV_HASH_FILE) ] && cat $(ENV_HASH_FILE) || echo "no_hash"); \
 	if [ "$$current_hash" != "$$stored_hash" ]; then \
 		changed=true; \
 	fi; \
 fi; \
 if [ -f .env.azure ]; then \
-	if command -v sha256sum >/dev/null 2>&1; then \
-		current_hash=$$(sha256sum .env.azure | cut -d' ' -f1); \
-	else \
-		current_hash=$$(shasum -a 256 .env.azure | cut -d' ' -f1); \
-	fi; \
+	current_hash=$(call env_hash,.env.azure); \
 	stored_hash=$$([ -f $(AZURE_ENV_HASH_FILE) ] && cat $(AZURE_ENV_HASH_FILE) || echo "no_hash"); \
 	if [ "$$current_hash" != "$$stored_hash" ]; then \
 		changed=true; \
@@ -40,9 +48,17 @@ fi
 endef
 
 define update_env_hashes
+$(require_sha256); \
 mkdir -p $(HASH_DIR); \
-if [ -f .env ]; then sha256sum .env | cut -d' ' -f1 > $(ENV_HASH_FILE); fi; \
-if [ -f .env.azure ]; then sha256sum .env.azure | cut -d' ' -f1 > $(AZURE_ENV_HASH_FILE); fi
+for f in .env .env.azure; do \
+	[ -f "$$f" ] || continue; \
+	hash=$(call env_hash,$$f); \
+	if [ -z "$$hash" ]; then \
+		echo "$$f のハッシュを計算できませんでした" >&2; \
+		exit 1; \
+	fi; \
+	echo "$$hash" > $(HASH_DIR)/$$f.hash; \
+done
 endef
 
 define build_with_env_check
@@ -65,8 +81,9 @@ $(HASH_DIR):
 check-env-status:
 	@echo "🔍 envファイルの変更状況:"
 	@echo "----------------------------------------"
+	@$(require_sha256)
 	@if [ -f .env ]; then \
-		current_hash=$$(sha256sum .env | cut -d' ' -f1); \
+		current_hash=$(call env_hash,.env); \
 		stored_hash=$$([ -f $(ENV_HASH_FILE) ] && cat $(ENV_HASH_FILE) || echo "no_hash"); \
 		if [ "$$current_hash" != "$$stored_hash" ]; then \
 			echo ".env: 変更あり"; \
@@ -77,7 +94,7 @@ check-env-status:
 		echo ".env: ファイルなし"; \
 	fi
 	@if [ -f .env.azure ]; then \
-		current_hash=$$(sha256sum .env.azure | cut -d' ' -f1); \
+		current_hash=$(call env_hash,.env.azure); \
 		stored_hash=$$([ -f $(AZURE_ENV_HASH_FILE) ] && cat $(AZURE_ENV_HASH_FILE) || echo "no_hash"); \
 		if [ "$$current_hash" != "$$stored_hash" ]; then \
 			echo ".env.azure: 変更あり"; \
@@ -132,6 +149,12 @@ client-setup:
 	cd apps/admin && cp .env-sample .env
 	cd utils/dummy-server && pnpm install && cp .env-sample .env
 
+# client-dev は public-viewer / admin の接続先を dummy-server（utils/dummy-server、8002 番）に向ける。
+# 各 app の .env（.env-sample の既定は Docker の API の 8000 番）より、ここで渡す環境変数が優先される。
+# client-dev-server / client-admin-dev-server を単独で起動した時は .env の値を使う。
+DUMMY_SERVER_BASEPATH ?= http://localhost:8002
+client-dev: export NEXT_PUBLIC_API_BASEPATH = $(DUMMY_SERVER_BASEPATH)
+client-dev: export API_BASEPATH = $(DUMMY_SERVER_BASEPATH)
 client-dev: client-dev-server client-admin-dev-server dummy-server
 
 client-dev-server:
@@ -166,7 +189,7 @@ $(eval AZURE_RESOURCE_GROUP ?= kouchou-ai-rg)
 $(eval AZURE_LOCATION ?= japaneast)
 $(eval AZURE_CONTAINER_ENV ?= kouchou-ai-env)
 $(eval AZURE_WORKSPACE_NAME ?= kouchou-ai-logs)
-$(eval AZURE_ACR_NAME ?= kouchouai$(shell date +%s | sha256sum | head -c 8))
+$(eval AZURE_ACR_NAME ?= kouchouai$(shell date +%s | $(SHA256_CMD) | head -c 8))
 $(eval AZURE_ACR_SKU ?= Basic)
 $(eval export)
 endef
@@ -248,6 +271,8 @@ azure-build:
 			--build-arg NEXT_PUBLIC_ADMIN_API_KEY="$(NEXT_PUBLIC_ADMIN_API_KEY)" \
 			--build-arg NEXT_PUBLIC_API_BASEPATH="$(NEXT_PUBLIC_API_BASEPATH)" \
 			--build-arg CLIENT_STATIC_BUILD_BASEPATH="$(CLIENT_STATIC_BUILD_BASEPATH)" \
+			--build-arg NEXT_PUBLIC_LOCAL_LLM_ADDRESS="$(NEXT_PUBLIC_LOCAL_LLM_ADDRESS)" \
+			--build-arg NEXT_PUBLIC_USE_AZURE="$(NEXT_PUBLIC_USE_AZURE)" \
 			-f ./apps/admin/Dockerfile \
 			-t $(AZURE_ACR_NAME).azurecr.io/admin:latest . && \
 		docker build --platform linux/amd64 --no-cache \
@@ -271,6 +296,8 @@ azure-build:
 			--build-arg NEXT_PUBLIC_ADMIN_API_KEY="$(NEXT_PUBLIC_ADMIN_API_KEY)" \
 			--build-arg NEXT_PUBLIC_API_BASEPATH="$(NEXT_PUBLIC_API_BASEPATH)" \
 			--build-arg CLIENT_STATIC_BUILD_BASEPATH="$(CLIENT_STATIC_BUILD_BASEPATH)" \
+			--build-arg NEXT_PUBLIC_LOCAL_LLM_ADDRESS="$(NEXT_PUBLIC_LOCAL_LLM_ADDRESS)" \
+			--build-arg NEXT_PUBLIC_USE_AZURE="$(NEXT_PUBLIC_USE_AZURE)" \
 			-f ./apps/admin/Dockerfile \
 			-t $(AZURE_ACR_NAME).azurecr.io/admin:latest .; \
 		docker build --platform linux/amd64 \
@@ -395,6 +422,7 @@ azure-assign-storage-access:
 # 環境変数の更新
 azure-config-update:
 	$(call read-env)
+	@$(MAKE) azure-check-revalidate-secret
 	docker run -it --rm -v $(shell pwd):/workspace -v $(HOME)/.azure:/root/.azure -w /workspace mcr.microsoft.com/azure-cli /bin/bash -c "\
 	    API_DOMAIN=\$$(az containerapp show --name api --resource-group $(AZURE_RESOURCE_GROUP) --query properties.configuration.ingress.fqdn -o tsv) && \
 	    PUBLIC_VIEWER_DOMAIN=\$$(az containerapp show --name public-viewer --resource-group $(AZURE_RESOURCE_GROUP) --query properties.configuration.ingress.fqdn -o tsv) && \
@@ -406,10 +434,10 @@ azure-config-update:
 	        --set-env-vars 'OPENAI_API_KEY=$(OPENAI_API_KEY)' 'PUBLIC_API_KEY=$(PUBLIC_API_KEY)' 'ADMIN_API_KEY=$(ADMIN_API_KEY)' 'LOG_LEVEL=info' 'AZURE_BLOB_STORAGE_ACCOUNT_NAME=$(AZURE_BLOB_STORAGE_ACCOUNT_NAME)' 'AZURE_BLOB_STORAGE_CONTAINER_NAME=$(AZURE_BLOB_STORAGE_CONTAINER_NAME)' 'STORAGE_TYPE=azure_blob' \"REVALIDATE_URL=https://\$$PUBLIC_VIEWER_DOMAIN/api/revalidate\" 'REVALIDATE_SECRET=$(REVALIDATE_SECRET)' && \
 	    echo '>>> 公開閲覧用の環境変数を更新...' && \
 	    az containerapp update --name public-viewer --resource-group $(AZURE_RESOURCE_GROUP) \
-	        --set-env-vars 'NEXT_PUBLIC_PUBLIC_API_KEY=$(PUBLIC_API_KEY)' \"NEXT_PUBLIC_API_BASEPATH=https://\$$API_DOMAIN\" \"API_BASEPATH=https://\$$API_DOMAIN\" && \
+	        --set-env-vars 'NEXT_PUBLIC_PUBLIC_API_KEY=$(PUBLIC_API_KEY)' \"NEXT_PUBLIC_API_BASEPATH=https://\$$API_DOMAIN\" \"API_BASEPATH=https://\$$API_DOMAIN\" 'REVALIDATE_SECRET=$(REVALIDATE_SECRET)' && \
 	    echo '>>> 管理画面の環境変数を更新...' && \
 	    az containerapp update --name admin --resource-group $(AZURE_RESOURCE_GROUP) \
-	        --set-env-vars 'NEXT_PUBLIC_ADMIN_API_KEY=$(ADMIN_API_KEY)' \"NEXT_PUBLIC_CLIENT_BASEPATH=https://\$$PUBLIC_VIEWER_DOMAIN\" \"NEXT_PUBLIC_API_BASEPATH=https://\$$API_DOMAIN\" \"API_BASEPATH=https://\$$API_DOMAIN\" \"CLIENT_STATIC_BUILD_BASEPATH=https://\$$STATIC_SITE_BUILDER_DOMAIN\" 'BASIC_AUTH_USERNAME=$(BASIC_AUTH_USERNAME)' 'BASIC_AUTH_PASSWORD=$(BASIC_AUTH_PASSWORD)' && \
+	        --set-env-vars 'NEXT_PUBLIC_ADMIN_API_KEY=$(ADMIN_API_KEY)' 'ADMIN_API_KEY=$(ADMIN_API_KEY)' \"NEXT_PUBLIC_CLIENT_BASEPATH=https://\$$PUBLIC_VIEWER_DOMAIN\" \"NEXT_PUBLIC_API_BASEPATH=https://\$$API_DOMAIN\" \"API_BASEPATH=https://\$$API_DOMAIN\" \"CLIENT_STATIC_BUILD_BASEPATH=https://\$$STATIC_SITE_BUILDER_DOMAIN\" 'BASIC_AUTH_USERNAME=$(BASIC_AUTH_USERNAME)' 'BASIC_AUTH_PASSWORD=$(BASIC_AUTH_PASSWORD)' && \
 	    echo '>>> 静的サイトビルダーの環境変数を更新...' && \
 	    az containerapp update --name static-site-builder --resource-group $(AZURE_RESOURCE_GROUP) \
 	        --set-env-vars 'NEXT_PUBLIC_PUBLIC_API_KEY=$(PUBLIC_API_KEY)' \"NEXT_PUBLIC_API_BASEPATH=https://\$$API_DOMAIN\" \"API_BASEPATH=https://\$$API_DOMAIN\""

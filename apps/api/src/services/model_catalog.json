@@ -4,8 +4,8 @@
     "value": "gpt-4o-mini",
     "label": "GPT-4o mini",
     "description": "GPT-4o mini",
-    "verified": false,
-    "verification_source": null,
+    "verified": true,
+    "verification_source": "https://github.com/digitaldemocracy2030/kouchou-ai/issues/912#issuecomment-6381103311",
     "available": true,
     "deprecated": false,
     "price": {
@@ -21,8 +21,8 @@
     "value": "gpt-4o",
     "label": "GPT-4o",
     "description": "GPT-4o",
-    "verified": false,
-    "verification_source": null,
+    "verified": true,
+    "verification_source": "https://github.com/digitaldemocracy2030/kouchou-ai/issues/912#issuecomment-6381103311",
     "available": true,
     "deprecated": false,
     "price": {
@@ -40,8 +40,8 @@
     "description": "o3-mini",
     "verified": false,
     "verification_source": null,
-    "available": true,
-    "deprecated": false,
+    "available": false,
+    "deprecated": true,
     "price": {
       "input": 1.1,
       "output": 4.4,
@@ -55,8 +55,8 @@
     "value": "gpt-5.6-terra",
     "label": "GPT-5.6 Terra",
     "description": "GPT-5.6 Terra",
-    "verified": false,
-    "verification_source": null,
+    "verified": true,
+    "verification_source": "https://github.com/digitaldemocracy2030/kouchou-ai/issues/912#issuecomment-6381103311",
     "available": true,
     "deprecated": false,
     "price": {
@@ -76,8 +76,8 @@
     "value": "gpt-5.6-luna",
     "label": "GPT-5.6 Luna",
     "description": "GPT-5.6 Luna",
-    "verified": false,
-    "verification_source": null,
+    "verified": true,
+    "verification_source": "https://github.com/digitaldemocracy2030/kouchou-ai/issues/912#issuecomment-6381103311",
     "available": true,
     "deprecated": false,
     "price": {
@@ -102,10 +102,10 @@
     "available": true,
     "deprecated": false,
     "price": {
-      "input": 0.35,
-      "output": 1.05,
-      "source": null,
-      "checked_at": null,
+      "input": 0.3,
+      "output": 2.5,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "checked_at": "2026-10-23",
       "conditions": "通常のテキスト入出力単価による概算。キャッシュ割引・追加サービスは含まない。"
     }
   },
@@ -239,7 +239,13 @@
     "verification_source": "analysis-core の埋め込み許可リスト (EMBDDING_MODELS)",
     "available": true,
     "deprecated": false,
-    "price": null
+    "price": {
+      "input": 0.02,
+      "output": 0,
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "checked_at": "2026-10-29",
+      "conditions": "埋め込みは入力トークンのみ課金（output は使わない）。通常単価による概算。"
+    }
   },
   {
     "provider": "openai",
@@ -251,7 +257,13 @@
     "verification_source": "analysis-core の埋め込み許可リスト (EMBDDING_MODELS)",
     "available": true,
     "deprecated": false,
-    "price": null
+    "price": {
+      "input": 0.13,
+      "output": 0,
+      "source": "https://developers.openai.com/api/docs/pricing",
+      "checked_at": "2026-10-29",
+      "conditions": "埋め込みは入力トークンのみ課金（output は使わない）。通常単価による概算。"
+    }
   },
   {
     "provider": "gemini",

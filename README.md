@@ -12,20 +12,22 @@
   - 開発者以外でも扱いやすいような機能 (CSV Upload)
   - 濃いクラスタ抽出機能
   - パブリックコメント用分析機能（予定）
-  - 多数派攻撃に対する防御機能（予定）
+  - 多数派攻撃（同じ内容の大量投稿）への対処（検討中、[#345](https://github.com/digitaldemocracy2030/kouchou-ai/issues/345)）
+
+> **まず試したい方へ（書籍を読んだ方も）**: インストールなしで使える[ブラウザ版](https://digitaldemocracy2030.github.io/kouchou-ai-serverless/)がおすすめです。このリポジトリはサーバで動く、機能がすべてそろった版で、下記の環境構築が必要です。試し方の道順は[書籍を読んだ方へ](https://digitaldemocracy2030.github.io/kouchou-ai/book)にまとめています。
 
 ## 前提条件
 
 - 一般ユーザー向け：
   - 安定版リリースをダウンロード（[Windows](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/windows-setup)/[Mac](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/mac-setup)/[Linux](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/linux-setup)の各ガイドを参照）
   - Docker（各ガイドに従ってインストール）
-  - OpenAI API キー
+  - OpenAI API キー（ChatGPT Plus とは別に API の課金設定が必要です。[APIの課金と429エラー](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/api-billing-and-rate-limits) を参照）
 - [ライセンスと結果の公開](docs/user-guide/license.md)：手元での分析、出力HTML、自作プラグインの扱い
 
 - 開発者向け：
   - docker
   - git
-  - OpenAI API キー
+  - OpenAI API キー（ChatGPT Plus とは別に API の課金設定が必要です。[APIの課金と429エラー](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/api-billing-and-rate-limits) を参照）
 ## セットアップ・起動
 
 ### 前提
@@ -39,13 +41,13 @@
 
 レポート作成時の意見グループ数（クラスタ数）の目安は以下の通りです：
 
-- コメント数の立方根（∛n）を基準として設定することをお勧めします
+- コメント数の立方根（∛n）を四捨五入した値を一層目、その二乗を二層目の目安とすることをお勧めします。ただし、推奨値の計算では一層目は 2〜10 の範囲に収められます（CLI では、二層目も意見の数を超えないように抑えられます）
 - 例：
-  - 1000 件のコメント: 10→100（一層目 → 二層目）
-  - 8000 件のコメント: 20→400
-  - 125 件のコメント: 5→25
-  - 400 件のコメント: 7→50
-- デフォルト設定は上記に基づいて設定されますが、コメント数に応じて調整することで最適な分析結果が得られます
+  - 125 件のコメント: 5→25（一層目 → 二層目）
+  - 400 件のコメント: 7→49
+  - 1000 件のコメント: 10→100
+  - 8000 件のコメント: 10→100（∛8000 = 20 ですが、一層目は最大 10 に制限されます）
+- 管理画面で CSV ファイルや入力プラグインからデータを読み込むと、上記の計算で求めた値が初期値として入ります。CLI で `hierarchical_clustering.cluster_nums` を省略した場合は、抽出後の意見の数をもとに同じ計算で決まります。コメント数や目的に応じて調整することで、より良い分析結果が得られます
 
 ### 手順
 
@@ -77,10 +79,12 @@ GPU を搭載したマシンでローカル LLM を使用したい場合は、�
    ```
 3. Ollama サービスが起動し、ホストからは `.env` の `OLLAMA_HOST_PORT` で指定したポート（既定は 11434）で利用可能になります。アプリからの接続先は引き続き `ollama:11434` です
    - ホストですでに別の Ollama などが 11434 番を使っていると、`failed to bind host port ... address already in use` で起動しません。その場合は `.env` の `OLLAMA_HOST_PORT` を空いている番号（例: `11435`）に変えてください。アプリはコンテナ間通信（`ollama:11434`）で接続するので、`NEXT_PUBLIC_LOCAL_LLM_ADDRESS` は変更不要です
-4. デフォルトでは `hf.co/elyza/Llama-3-ELYZA-JP-8B-GGUF` モデルが自動的にダウンロードされます
+4. デフォルトでは `gemma4:e4b` モデルが自動的にダウンロードされます
+   - gemma4 は思考型のモデルです。`.env` に `LOCAL_LLM_REASONING_EFFORT=none` を設定すると思考を止め、1 件あたりの時間が 3 分の 1 ほどになります
+   - どのモデルを選ぶとよいかは [ローカルLLMのモデル選び（品質の測定結果）](docs/self-hosting/local-llm-models.md) を参照してください。2026-11 の測定では gemma-4-E4B がクラウドの既定モデルに劣らず、ELYZA-JP-8B はプロンプトの入出力例を出力に写すことがありました
 5. ダウンロードが完了したモデルはレポート生成時に選択して使用できます
 
-**前提条件**:
+**前提条件**（NVIDIA の GPU で動かす場合。GPU が無い PC は下の「注意」を参照）:
 
 - **Linux**・**Windows**：
 
@@ -89,14 +93,15 @@ GPU を搭載したマシンでローカル LLM を使用したい場合は、�
   - NVIDIA Container Toolkit に相当するものがインストールされていること
     - Linux では nvidia-docker2 / NVIDIA Container Toolkit
     - Windows では Docker Desktop の GPU サポート設定
-  - デフォルトのモデルデータのダウンロードとインストールに約 5GB 以上の空きディスク容量が必要
+  - デフォルトのモデルデータのダウンロードとインストールに約 7GB 以上の空きディスク容量が必要
 
 - **macOS**：
   - Apple Silicon (M1/M2/M3)やほとんどの Intel Mac では、NVIDIA GPU の利用は基本的に対応していません
 
 **注意**:
 
-- ローカル LLM の使用には十分な GPU メモリが必要です（8GB 以上推奨）
+- GPU で動かす場合は、十分な GPU メモリが必要です（8GB 以上推奨）
+- GPU が無い PC でも、`docker compose -f compose.yaml -f compose.cpu.yaml --profile ollama up -d` で CPU だけで動かせます。意見 400 件で約 1 時間 45 分かかり、メモリは 16GB 以上が目安です。詳しくは [ローカルLLMで動かす PC の目安](docs/self-hosting/local-llm-pc-requirements.md) を参照してください
 - 初回起動時にはモデルのダウンロードに時間がかかる場合があります
 
 ### Google Analytics の設定
@@ -205,6 +210,8 @@ make client-build-static
 ## public-viewer の開発環境の構築手順
 
 フロントエンドのアプリケーション(public-viewer と admin) を開発用のダミーサーバ (dummy-server) をバックエンドとして起動する手順です。
+
+dummy-server は `http://localhost:8002` で起動します。`make client-dev` は public-viewer と admin の接続先を dummy-server に向けて起動するので、`.env` の `NEXT_PUBLIC_API_BASEPATH`（`.env-sample` の既定値は Docker の API 向けの `http://localhost:8000`）を書き換える必要はありません。うまく表示されない場合は [管理画面で「レポートの取得に失敗しました」と表示される](docs/development/admin-report-fetch-troubleshooting.md) を参照してください。
 
 ### 1. public-viewer, admin, dummy-server の環境構築
 

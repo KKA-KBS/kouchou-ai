@@ -2,6 +2,8 @@ import subprocess
 import sys
 import threading
 
+import pytest
+
 from src.schemas.admin_report import Comment, Prompt, ReportInput
 
 
@@ -60,7 +62,8 @@ def test_build_config_defaults_to_hierarchical_mode():
     config = _build_config(report_input)
 
     assert config["analysis_mode"] == "hierarchical"
-    assert config["hierarchical_clustering"] == {"cluster_nums": [3, 6]}
+    # Web 経路は #515 の UMAP 再利用（CLI 専用）を使わないので umap_model.pkl を保存させない
+    assert config["hierarchical_clustering"] == {"cluster_nums": [3, 6], "save_umap_model": False}
     assert config["hierarchical_initial_labelling"]["prompt"] == "init"
     assert config["hierarchical_merge_labelling"]["prompt"] == "merge"
     assert config["hierarchical_overview"] == {"prompt": "ov"}
@@ -92,6 +95,14 @@ def test_build_config_includes_embedding_model_when_specified():
 
     config = _build_config(make_report_input(embedding_model="text-embedding-3-large"))
     assert config["embedding"]["model"] == "text-embedding-3-large"
+
+
+def test_build_config_original_comments_default_off_and_passes_opt_in():
+    """元コメント本文の公開は既定 OFF。管理画面で ON にした時だけ analysis-core の config に渡る。"""
+    from src.services.report_launcher import _build_config
+
+    assert _build_config(make_report_input())["enable_original_comments"] is False
+    assert _build_config(make_report_input(enable_original_comments=True))["enable_original_comments"] is True
 
 
 def test_build_config_omits_embedding_section_when_not_specified():
@@ -570,7 +581,9 @@ def test_monitor_process_reads_workflow_status_and_syncs_outputs(monkeypatch, tm
             calls["syncs"].append(("status", None))
 
     monkeypatch.setattr(
-        report_launcher, "set_status", lambda current_slug, status: calls["statuses"].append((current_slug, status))
+        report_launcher,
+        "set_status_unless_deleted",
+        lambda current_slug, status: calls["statuses"].append((current_slug, status)),
     )
     monkeypatch.setattr(
         report_launcher,
@@ -634,7 +647,9 @@ def test_monitor_process_marks_error_when_artifact_upload_fails(monkeypatch, tmp
             calls["syncs"].append(("status", None))
 
     monkeypatch.setattr(
-        report_launcher, "set_status", lambda current_slug, status: calls["statuses"].append((current_slug, status))
+        report_launcher,
+        "set_status_unless_deleted",
+        lambda current_slug, status: calls["statuses"].append((current_slug, status)),
     )
     monkeypatch.setattr(report_launcher, "update_token_usage", lambda *args: None)
     monkeypatch.setattr(report_launcher, "ReportSyncService", DummyReportSyncService)
@@ -782,7 +797,9 @@ def test_monitor_process_persists_error_log_excerpt_when_process_fails(monkeypat
             return 1
 
     monkeypatch.setattr(
-        report_launcher, "set_status", lambda current_slug, status: calls["statuses"].append((current_slug, status))
+        report_launcher,
+        "set_status_unless_deleted",
+        lambda current_slug, status: calls["statuses"].append((current_slug, status)),
     )
 
     report_launcher._monitor_process(DummyProcess(), slug)
@@ -794,6 +811,44 @@ def test_monitor_process_persists_error_log_excerpt_when_process_fails(monkeypat
     assert status_data["error_log_path"] == report_launcher.ANALYSIS_LOG_FILENAME
     assert status_data["error_log_excerpt"] == "line 1\nline 2\nRuntimeError: boom"
     assert calls["statuses"] == [(slug, "error")]
+
+
+@pytest.mark.parametrize("retcode", [-9, 137])
+def test_monitor_process_reports_possible_oom_when_killed_by_sigkill(monkeypatch, tmp_path, retcode):
+    """OOM kill（SIGKILL）で落ちたときは、メモリ不足の可能性をエラー文に出す。"""
+    import json
+
+    from src.services import report_launcher
+
+    slug = "demo"
+    report_dir = tmp_path / "reports"
+    config_dir = tmp_path / "configs"
+    (report_dir / slug).mkdir(parents=True)
+    config_dir.mkdir(parents=True)
+    (report_dir / slug / report_launcher.ANALYSIS_LOG_FILENAME).write_text("clustering 10%", encoding="utf-8")
+
+    monkeypatch.setattr(report_launcher.settings, "REPORT_DIR", report_dir)
+    monkeypatch.setattr(report_launcher.settings, "CONFIG_DIR", config_dir)
+    statuses = []
+
+    def fake_set_status_unless_deleted(current_slug, status):
+        statuses.append((current_slug, status))
+        return True
+
+    monkeypatch.setattr(report_launcher, "set_status_unless_deleted", fake_set_status_unless_deleted)
+
+    class DummyProcess:
+        def wait(self):
+            return retcode
+
+    report_launcher._monitor_process(DummyProcess(), slug)
+
+    status_data = json.loads((report_dir / slug / "hierarchical_status.json").read_text(encoding="utf-8"))
+    assert status_data["status"] == "error"
+    assert "SIGKILL" in status_data["error"]
+    assert "out of memory" in status_data["error"]
+    assert status_data["error_log_excerpt"] == "clustering 10%"
+    assert statuses == [(slug, "error")]
 
 
 def test_execute_aggregation_runs_monitor_flow_and_preserves_existing_status(monkeypatch, tmp_path):
@@ -1041,3 +1096,266 @@ def test_recover_interrupted_reports_does_nothing_without_processing_entries(mon
     report_launcher.recover_interrupted_reports()
 
     assert json.loads(status_file.read_text(encoding="utf-8"))["old"]["status"] == "ready"
+
+
+class _FinishedProcess:
+    def wait(self):
+        return 0
+
+
+class _SyncOk:
+    def __init__(self, calls):
+        self._calls = calls
+
+    def sync_report_files_to_storage(self, value):
+        from src.tenant import current_tenant
+
+        self._calls.append(("report", value, current_tenant()))
+        return True
+
+    def sync_input_file_to_storage(self, value):
+        from src.tenant import current_tenant
+
+        self._calls.append(("input", value, current_tenant()))
+        return True
+
+    def sync_config_file_to_storage(self, value):
+        from src.tenant import current_tenant
+
+        self._calls.append(("config", value, current_tenant()))
+        return True
+
+    def sync_status_file_to_storage(self):
+        from src.tenant import current_tenant
+
+        self._calls.append(("status", None, current_tenant()))
+
+
+def _seed_tenant_reports(slug: str) -> None:
+    from src.services import report_status
+
+    report_status._report_status.clear()
+    for tenant in ("ashisuto", "demo1"):
+        report_status._report_status[f"{tenant}:{slug}"] = {
+            "slug": slug,
+            "tenant_id": tenant,
+            "status": "processing",
+            "title": "t",
+            "description": "d",
+            "visibility": "unlisted",
+        }
+
+
+def test_monitor_thread_sets_ready_only_for_the_request_tenant(monkeypatch, tmp_path):
+    from src.services import report_launcher, report_status
+    from src.tenant import current_tenant, reset_tenant, set_tenant
+
+    slug = "same-slug"
+    status_file = tmp_path / "report_status.json"
+    monkeypatch.setattr(report_status, "STATE_FILE", status_file)
+    monkeypatch.setattr(report_launcher.settings, "REPORT_DIR", tmp_path / "reports")
+    calls = []
+    monkeypatch.setattr(report_launcher, "ReportSyncService", lambda: _SyncOk(calls))
+    _seed_tenant_reports(slug)
+
+    assert current_tenant() is None
+    token = set_tenant("ashisuto")
+    try:
+        thread = report_launcher._start_monitor_thread(_FinishedProcess(), slug, None)
+    finally:
+        reset_tenant(token)
+    thread.join(5)
+
+    assert thread.is_alive() is False
+    assert current_tenant() is None
+    assert report_status._report_status[f"ashisuto:{slug}"]["status"] == "ready"
+    assert report_status._report_status[f"demo1:{slug}"]["status"] == "processing"
+    assert ("report", slug, "ashisuto") in calls
+    assert all(tenant != "demo1" for _, _, tenant in calls)
+
+
+def test_monitor_thread_without_tenant_does_not_adopt_another_tenant(monkeypatch, tmp_path):
+    from src.services import report_launcher, report_status
+    from src.tenant import current_tenant, reset_tenant, set_tenant
+
+    slug = "same-slug"
+    status_file = tmp_path / "report_status.json"
+    monkeypatch.setattr(report_status, "STATE_FILE", status_file)
+    monkeypatch.setattr(report_launcher.settings, "REPORT_DIR", tmp_path / "reports")
+    monkeypatch.setattr(report_launcher, "ReportSyncService", lambda: _SyncOk([]))
+    _seed_tenant_reports(slug)
+
+    token = set_tenant(None)
+    try:
+        thread = report_launcher._start_monitor_thread(_FinishedProcess(), slug, None)
+    finally:
+        reset_tenant(token)
+    thread.join(5)
+
+    assert current_tenant() is None
+    assert report_status._report_status[f"ashisuto:{slug}"]["status"] == "processing"
+    assert report_status._report_status[f"demo1:{slug}"]["status"] == "processing"
+
+
+def test_recover_interrupted_reports_keeps_tenants_apart(monkeypatch, tmp_path):
+    import json
+
+    from src.services import report_launcher, report_status
+    from src.tenant import current_tenant
+
+    report_dir = tmp_path / "reports"
+    report_dir.mkdir()
+    status_file = tmp_path / "report_status.json"
+    done = "done-a"
+    other = "other-b"
+    status_file.write_text(
+        json.dumps(
+            {
+                f"ashisuto:{done}": {
+                    "slug": done,
+                    "tenant_id": "ashisuto",
+                    "status": "processing",
+                    "title": "t",
+                    "description": "d",
+                    "visibility": "unlisted",
+                },
+                f"demo1:{other}": {
+                    "slug": other,
+                    "tenant_id": "demo1",
+                    "status": "processing",
+                    "title": "t",
+                    "description": "d",
+                    "visibility": "unlisted",
+                },
+                "mismatch": {
+                    "slug": "mismatch",
+                    "tenant_id": "ashisuto",
+                    "status": "processing",
+                    "title": "t",
+                    "description": "d",
+                    "visibility": "unlisted",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (report_dir / done).mkdir()
+    (report_dir / done / "hierarchical_status.json").write_text(json.dumps({"status": "completed"}), encoding="utf-8")
+    (report_dir / done / "hierarchical_result.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(report_launcher.settings, "REPORT_DIR", report_dir)
+    monkeypatch.setattr(report_status, "STATE_FILE", status_file)
+    calls = []
+    monkeypatch.setattr(report_launcher, "ReportSyncService", lambda: _SyncOk(calls))
+
+    assert current_tenant() is None
+    report_launcher.recover_interrupted_reports()
+
+    saved = json.loads(status_file.read_text(encoding="utf-8"))
+    assert saved[f"ashisuto:{done}"]["status"] == "ready"
+    assert saved[f"demo1:{other}"]["status"] == "error"
+    assert saved["mismatch"]["status"] == "processing"
+    assert ("report", done, "ashisuto") in calls
+    assert current_tenant() is None
+
+
+def _setup_deleted_report(monkeypatch, tmp_path, slug):
+    import json
+
+    from src.services import report_launcher, report_status
+
+    report_dir = tmp_path / "reports"
+    config_dir = tmp_path / "configs"
+    data_dir = tmp_path / "data"
+    (report_dir / slug).mkdir(parents=True)
+    config_dir.mkdir(parents=True)
+    data_dir.mkdir(parents=True)
+    (report_dir / slug / "hierarchical_status.json").write_text(
+        json.dumps({"status": "completed", "completed_jobs": [{"step": "hierarchical_aggregation"}]}),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(report_launcher.settings, "REPORT_DIR", report_dir)
+    monkeypatch.setattr(report_launcher.settings, "CONFIG_DIR", config_dir)
+    monkeypatch.setattr(report_status.settings, "DATA_DIR", data_dir)
+    monkeypatch.setattr(report_status, "STATE_FILE", data_dir / "report_status.json")
+
+    report_status._report_status.clear()
+    report_status._report_status[slug] = {
+        "slug": slug,
+        "source_slug": None,
+        "status": "deleted",
+        "title": "t",
+        "description": "d",
+        "is_pubcom": False,
+        "visibility": "public",
+        "created_at": "2026-05-20T00:00:00+00:00",
+    }
+    report_status.save_status()
+
+    class DummyReportSyncService:
+        def sync_report_files_to_storage(self, value):
+            return True
+
+        def sync_input_file_to_storage(self, value):
+            return True
+
+        def sync_config_file_to_storage(self, value):
+            return True
+
+        def sync_status_file_to_storage(self):
+            pass
+
+    monkeypatch.setattr(report_launcher, "ReportSyncService", DummyReportSyncService)
+    return report_dir
+
+
+def test_monitor_process_keeps_deleted_status_when_aggregation_completes(monkeypatch, tmp_path):
+    # 再集計の実行中に削除されたレポートを、完了時に ready へ戻さない（削除前の公開状態で復活させない）
+    import json
+
+    from src.services import report_launcher, report_status
+
+    slug = "demo"
+    _setup_deleted_report(monkeypatch, tmp_path, slug)
+
+    class DummyProcess:
+        def wait(self):
+            return 0
+
+    report_launcher._monitor_process(DummyProcess(), slug)
+
+    assert report_status._report_status[slug]["status"] == "deleted"
+    saved = json.loads(report_status.STATE_FILE.read_text(encoding="utf-8"))
+    assert saved[slug]["status"] == "deleted"
+
+
+def test_monitor_process_keeps_deleted_status_when_process_fails(monkeypatch, tmp_path):
+    from src.services import report_launcher, report_status
+
+    slug = "demo"
+    _setup_deleted_report(monkeypatch, tmp_path, slug)
+
+    class DummyProcess:
+        def wait(self):
+            return 1
+
+    report_launcher._monitor_process(DummyProcess(), slug)
+
+    assert report_status._report_status[slug]["status"] == "deleted"
+
+
+def test_monitor_process_keeps_deleted_status_when_upload_fails(monkeypatch, tmp_path):
+    from src.services import report_launcher, report_status
+
+    slug = "demo"
+    _setup_deleted_report(monkeypatch, tmp_path, slug)
+    monkeypatch.setattr(report_launcher, "_sync_report_artifacts_to_storage", lambda _slug: False)
+
+    class DummyProcess:
+        def wait(self):
+            return 0
+
+    report_launcher._monitor_process(DummyProcess(), slug)
+
+    assert report_status._report_status[slug]["status"] == "deleted"

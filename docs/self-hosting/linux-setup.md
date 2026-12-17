@@ -17,13 +17,19 @@
 1. 以下のコマンドを実行して、Dockerをインストールします：
 ```bash
 sudo apt-get update
-sudo apt-get install -y docker.io docker-compose
+sudo apt-get install -y docker.io docker-compose-v2
 sudo systemctl enable docker
 sudo systemctl start docker
 sudo usermod -aG docker $USER
 ```
+   セットアップスクリプトは `docker compose`（Docker Compose v2）を使います。`docker-compose` パッケージ（旧来の v1）では動かないので、`docker-compose-v2` を入れてください。[Docker 公式の手順](https://docs.docker.com/engine/install/ubuntu/)で `docker-ce` と `docker-compose-plugin` を入れても構いません。
 2. 一度ログアウトして再ログインし、Docker権限を反映させます。
-3. 以下のコマンドでDockerが正常に動作していることを確認します：`docker --version`
+3. 以下のコマンドでDockerとDocker Composeが正常に動作していることを確認します：
+```bash
+docker --version
+docker compose version
+```
+   `docker compose version` でバージョンが表示されず、`unknown command` などのエラーになる場合は、Docker Compose v2 が入っていません。手順 1 の `docker-compose-v2` のインストールを確認してください。
 
 ### 2. 広聴AIのダウンロード
 
@@ -37,7 +43,7 @@ unzip ダウンロードしたzipファイル -d 展開先のパス
 
 1. [OpenAI API](https://platform.openai.com/api-keys)にアクセスし、OpenAI APIキーを取得します（OpenAIモデルを使用する場合）。
 2. [Google AI Studio](https://ai.google.dev/gemini-api/docs/api-key)にアクセスし、Gemini APIキーを取得します（Geminiモデルを使用する場合）。
-3. 各サービスの利用には課金が発生する場合があります。事前にクレジットをチャージしておくことをお勧めします。
+3. 各サービスの利用には課金が発生する場合があります。OpenAI API は従量課金で、ChatGPT Plus とは別の契約で、事前に OpenAI Platform で支払い方法を登録し、残高（クレジット）を用意しておく必要があります（新しく始めるアカウントは前払い方式で、クレジットの購入が必要です）。課金の仕組みと、残高不足・レート制限（429 エラー）の見分け方は[APIの課金と429エラー](api-billing-and-rate-limits.md)を参照してください。
 
 ### 4. セットアップの実行
 

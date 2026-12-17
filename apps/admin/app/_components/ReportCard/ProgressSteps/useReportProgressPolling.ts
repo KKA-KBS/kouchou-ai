@@ -1,25 +1,18 @@
 import { useCallback, useEffect, useState } from "react";
-import { stepKeys } from "./progressStepsConfig";
+import { fetchReportStep } from "./fetchReportStep";
 
-type Progress = (typeof stepKeys)[number] | "loading" | "completed" | "error";
-type StepJsonResponse = {
-  status?: string;
-  current_step?: string;
-  error_message?: string | null;
-  error_log_excerpt?: string | null;
-};
+// "loading" / "completed" / "error" 以外は analysis-core の工程名（分析方式によって変わるので string で持つ）
+type Progress = string;
 
-function isProgress(value: string): value is Progress {
-  return (
-    value === "loading" ||
-    value === "completed" ||
-    value === "error" ||
-    stepKeys.includes(value as (typeof stepKeys)[number])
-  );
+function toPlannedSteps(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  const steps = value.filter((step): step is string => typeof step === "string" && step.length > 0);
+  return steps.length > 0 ? steps : null;
 }
 
 export function useReportProgressPoll(slug: string) {
   const [progress, setProgress] = useState<Progress>("loading");
+  const [plannedSteps, setPlannedSteps] = useState<string[] | null>(null);
   const [isError, setIsError] = useState<boolean>(false);
   const [isPolling, setIsPolling] = useState<boolean>(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -28,7 +21,6 @@ export function useReportProgressPoll(slug: string) {
   useEffect(() => {
     if (!isPolling) return;
 
-    const encodedSlug = encodeURIComponent(slug);
     let cancelled = false;
     let retryCount = 0;
     const maxRetries = 10;
@@ -37,30 +29,25 @@ export function useReportProgressPoll(slug: string) {
       if (cancelled) return;
 
       try {
-        const response = await fetch(
-          `${process.env.NEXT_PUBLIC_API_BASEPATH}/admin/reports/${encodedSlug}/status/step-json`,
-          {
-            headers: {
-              "x-api-key": process.env.NEXT_PUBLIC_ADMIN_API_KEY || "",
-              "Content-Type": "application/json",
-              // キャッシュを防止するためのヘッダーを追加
-              "Cache-Control": "no-cache, no-store, must-revalidate",
-              Pragma: "no-cache",
-            },
-          },
-        );
+        const result = await fetchReportStep(slug);
 
-        if (response.ok) {
-          const data = (await response.json()) as StepJsonResponse;
+        if (result.ok) {
+          const data = result.body;
 
-          if (!data.current_step || data.current_step === "loading") {
+          const isLoadingStep = !data.current_step || data.current_step === "loading";
+
+          // 工程が始まる前の失敗（current_job が無いまま error）も、loading として待ち続けずにエラーを出す
+          if (isLoadingStep && data.status !== "error") {
             retryCount = 0;
             setTimeout(poll, 3000);
             return;
           }
 
-          if (isProgress(data.current_step)) {
-            setProgress(data.current_step);
+          // 失敗した工程が分からないときは "error" にし、どの工程にも失敗マークを付けない
+          setProgress(isLoadingStep ? "error" : (data.current_step as string));
+          const steps = toPlannedSteps(data.steps);
+          if (steps) {
+            setPlannedSteps(steps);
           }
 
           if (data.status === "error") {
@@ -113,5 +100,5 @@ export function useReportProgressPoll(slug: string) {
   // completed / error で止めたポーリングをもう一度始める（completed の後にレポートが error になった時に理由を取り直す）
   const restartPolling = useCallback(() => setIsPolling(true), []);
 
-  return { progress, isError, errorMessage, errorLogExcerpt, restartPolling };
+  return { progress, plannedSteps, isError, errorMessage, errorLogExcerpt, restartPolling };
 }

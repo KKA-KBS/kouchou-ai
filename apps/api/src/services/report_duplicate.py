@@ -3,6 +3,8 @@ import json
 import os
 import shutil
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -11,9 +13,17 @@ from fastapi import HTTPException
 from src.config import settings
 from src.schemas.admin_report import ReportDuplicateOverrides, ReportDuplicateRequest
 from src.schemas.report_config import ReportConfig
-from src.services.analysis_config import prune_config_for_mode
-from src.services.report_launcher import launch_report_generation_from_config
-from src.services.report_status import add_new_report_to_status_from_config, delete_report_from_status, slug_exists
+from src.services import report_status
+from src.services.analysis_config import preserve_llm_grouping_sample_size, prune_config_for_mode
+from src.services.llm_provider import apply_server_llm_settings
+from src.services.model_catalog import EMBEDDING_KIND, models_for_provider
+from src.services.report_launcher import disable_umap_model_saving, launch_report_generation_from_config
+from src.services.report_status import (
+    add_new_report_to_status_from_config,
+    delete_report_from_status,
+    slug_exists,
+    slug_exists_in_any_tenant,
+)
 from src.services.report_sync import ReportSyncService
 from src.utils.logger import setup_logger
 from src.utils.slug_utils import validate_slug
@@ -21,6 +31,8 @@ from src.utils.slug_utils import validate_slug
 logger = setup_logger()
 
 LOCK_TTL_SECONDS = 10 * 60
+# 複製元の入力 CSV を取得できず、抽出済みの意見から入力を作り直したことを示す status の警告コード
+SOURCE_INPUT_RECONSTRUCTED_WARNING = "source_input_reconstructed"
 LOCK_DIR_NAME = ".duplicate_locks"
 
 REUSE_ARTIFACTS = (
@@ -154,7 +166,7 @@ def release_duplicate_lock(lock_path: Path) -> None:
 
 
 def slug_exists_anywhere(slug: str, include_input: bool = True) -> bool:
-    if slug_exists(slug):
+    if slug_exists(slug) or slug_exists_in_any_tenant(slug):
         return True
     if (settings.CONFIG_DIR / f"{slug}.json").exists():
         return True
@@ -163,6 +175,34 @@ def slug_exists_anywhere(slug: str, include_input: bool = True) -> bool:
     if (settings.REPORT_DIR / slug).exists():
         return True
     return False
+
+
+class ReportIdInUseError(Exception):
+    """入力 CSV を保存・削除しようとした ID が、既存のレポートで使われていることを表す例外"""
+
+    def __init__(self, slug: str):
+        super().__init__(f"ID {slug} は既存のレポートで使われています。別のIDを指定してください")
+        self.slug = slug
+
+
+@contextmanager
+def guard_unused_report_id(slug: str) -> Iterator[None]:
+    """既存レポートの ID でないことを確かめ、その判定を保ったまま入力 CSV の保存・削除を行わせる
+
+    レポート作成（launch_report_generation）は report_status のロック内で status に登録してから
+    入力 CSV を書く。判定から保存・削除までを同じロックで囲むと、作成と交差しても
+    「保存・削除のあとに作成が登録して入力 CSV を書き直す」か「作成の登録後に判定して拒否する」の
+    どちらかになり、作成したレポートの入力 CSV を上書き・削除しない。
+    外部からの取得など時間のかかる処理は、このブロックの外で行うこと。
+    作成前の取り込みで作られる inputs/<id>.csv だけの状態は、再取り込み・クリアを許すため衝突に含めない。
+
+    Raises:
+        ReportIdInUseError: 既存のレポートで使われている ID の場合
+    """
+    with report_status._lock:
+        if slug_exists_anywhere(slug, include_input=False):
+            raise ReportIdInUseError(slug)
+        yield
 
 
 def _load_report_result(slug: str) -> dict:
@@ -249,8 +289,11 @@ def _generate_slug(source_slug: str) -> str:
 
 
 def _apply_overrides(config: dict, overrides: ReportDuplicateOverrides | None) -> dict:
+    config = preserve_llm_grouping_sample_size(config)
     if overrides is None:
         return config
+
+    source_provider = config.get("provider") or "openai"
 
     if overrides.question is not None:
         config["question"] = overrides.question
@@ -264,16 +307,32 @@ def _apply_overrides(config: dict, overrides: ReportDuplicateOverrides | None) -
         config["provider"] = overrides.provider
     if overrides.workers is not None:
         config.setdefault("extraction", {})["workers"] = overrides.workers
+        # 作成時 (report_launcher._build_config) と同じく、LLM を並列に呼ぶ初期・統合ラベリングにも
+        # 反映する。ラベリングのセクションが無い llm_grouping では、セクションを新しく作らない。
+        # hierarchical_aggregation.sampling_num は作成時に workers と同じ値を入れているが、
+        # 並列数ではなく集計のサンプル数で、aggregation の再実行判定 params にも入っているため連動させない。
+        for section in ("hierarchical_initial_labelling", "hierarchical_merge_labelling"):
+            if isinstance(config.get(section), dict):
+                config[section]["workers"] = overrides.workers
     if overrides.is_pubcom is not None:
         config["is_pubcom"] = overrides.is_pubcom
     if overrides.enable_source_link is not None:
         config["enable_source_link"] = overrides.enable_source_link
+    if overrides.enable_original_comments is not None:
+        config["enable_original_comments"] = overrides.enable_original_comments
     if overrides.is_embedded_at_local is not None:
         config["is_embedded_at_local"] = overrides.is_embedded_at_local
     if overrides.local_llm_address is not None:
         config["local_llm_address"] = overrides.local_llm_address
     if overrides.cluster is not None:
         config.setdefault("hierarchical_clustering", {})["cluster_nums"] = overrides.cluster
+    if config.get("analysis_mode") == "llm_grouping":
+        options = overrides.llm_grouping.model_dump(exclude_none=True) if overrides.llm_grouping else {}
+        if overrides.workers is not None:
+            options["workers"] = overrides.workers
+        if options:
+            llm_grouping = config.get("llm_grouping")
+            config["llm_grouping"] = {**(llm_grouping if isinstance(llm_grouping, dict) else {}), **options}
 
     if overrides.prompt is not None:
         if overrides.prompt.extraction is not None:
@@ -285,7 +344,59 @@ def _apply_overrides(config: dict, overrides: ReportDuplicateOverrides | None) -
         if overrides.prompt.overview is not None:
             config.setdefault("hierarchical_overview", {})["prompt"] = overrides.prompt.overview
 
+    _resolve_embedding_for_provider_change(config, source_provider, overrides)
     return config
+
+
+# 埋め込み API を持たない（OpenRouter）か、選べる埋め込みモデルが無い（local）プロバイダ。
+# 新規作成画面と同じく、サーバ内埋め込み（is_embedded_at_local）を求める。
+PROVIDERS_REQUIRING_LOCAL_EMBEDDING = ("openrouter", "local")
+
+
+def _resolve_embedding_for_provider_change(
+    config: dict, source_provider: str, overrides: ReportDuplicateOverrides
+) -> None:
+    """プロバイダを替えた複製で、複製元の埋め込みモデルを新しいプロバイダで使えるものに揃える
+
+    複製は複製元の embedding.model を引き継ぐ（同じベクトル空間を保つため）。プロバイダを替えると
+    抽出から再実行され、埋め込みもやり直しになるが、複製元のモデルのままだと新しいプロバイダで使えず
+    （例: gemini-embedding-001 を OpenAI に送る）、抽出を課金し終えた後に失敗する。
+    プロバイダを替えない複製と、埋め込みモデルを明示した複製には手を入れない。
+    """
+    new_provider = config.get("provider") or "openai"
+    if new_provider == source_provider or overrides.embedding_model is not None:
+        return
+
+    if new_provider in PROVIDERS_REQUIRING_LOCAL_EMBEDDING:
+        if not config.get("is_embedded_at_local"):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"AI プロバイダを {new_provider} に替えるときは、サーバ内埋め込み（is_embedded_at_local）を"
+                    "有効にしてください。このプロバイダでは埋め込みモデルを選べません"
+                    "（管理画面では『再利用』ページで切り替えられます）。"
+                ),
+            )
+        return
+
+    if new_provider == "azure":
+        # Azure はサーバー設定の埋め込みデプロイを使う。新規作成と同じく embedding セクションを省き、
+        # 複製元の別プロバイダのモデル名を成果物に残さない。
+        config.pop("embedding", None)
+        return
+
+    candidates = [
+        row["value"]
+        for row in models_for_provider(new_provider, kind=EMBEDDING_KIND)
+        if row.get("available", True) and not row.get("deprecated")
+    ]
+    if not candidates:
+        return
+    embedding = config.get("embedding") if isinstance(config.get("embedding"), dict) else {}
+    if embedding.get("model") in candidates:
+        return
+    # 新規作成画面の初期選択と同じく、カタログで先頭の利用可能なモデルを使う
+    config["embedding"] = {**embedding, "model": candidates[0]}
 
 
 def _ensure_source_input(slug: str) -> Path:
@@ -300,16 +411,35 @@ def _ensure_source_input(slug: str) -> Path:
     raise HTTPException(status_code=404, detail="Source input file not found")
 
 
-def _ensure_source_artifacts(slug: str, file_names: tuple[str, ...]) -> None:
-    missing = []
-    for name in file_names:
-        if not (settings.REPORT_DIR / slug / name).exists():
-            missing.append(name)
+def _is_usable_artifact(path: Path) -> bool:
+    """中身のある成果物ファイルかどうか（0 バイトはダウンロードの失敗跡などとみなし、無いものとして扱う）"""
+    try:
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
 
-    if not missing:
-        return
 
-    ReportSyncService().download_report_artifacts(slug, missing)
+def _ensure_source_artifacts(slug: str, file_names: tuple[str, ...]) -> set[str]:
+    """複製元の成果物のうち足りないものをストレージから取得し、再利用できるファイル名を返す
+
+    無いファイルと 0 バイトのファイルを取得し直す。取得に失敗したもの・取得しても空のものは
+    返り値に含めない（呼び出し側はそれをコピーせず、analysis-core に再計算させる）。
+    """
+    source_dir = settings.REPORT_DIR / slug
+    missing = [name for name in file_names if not _is_usable_artifact(source_dir / name)]
+
+    if missing:
+        downloaded = ReportSyncService().download_report_artifacts(slug, missing)
+        still_missing = [name for name in missing if not _is_usable_artifact(source_dir / name)]
+        if still_missing:
+            logger.warning(
+                "複製元の成果物を取得できなかったため、再利用せずに再計算します",
+                slug=slug,
+                files=still_missing,
+                download_succeeded=bool(downloaded),
+            )
+
+    return {name for name in file_names if _is_usable_artifact(source_dir / name)}
 
 
 def duplicate_report(
@@ -361,14 +491,30 @@ def duplicate_report(
                 source_result.get("arguments") or [],
                 new_input_path,
             )
+            # 旧形式レポートの救済として続けるが、元の入力とは別物になる（意見を再抽出し、属性列が無く、
+            # 件数は回答数ではなく意見数になる）。ファイルが無いのか取得に失敗したのかは区別できないので、
+            # 黙らずにログと status の警告に残す。
+            logger.warning(
+                f"複製元 {source_slug} の入力 CSV を取得できなかったため、抽出済みの意見 {input_limit_override} 件から"
+                f"入力を作り直して {new_slug} を作成します。属性と回答数は引き継がれません"
+            )
         created_any = True
 
         config["name"] = new_slug
         config["input"] = new_slug
+        # v2.1.0 より前に作ったレポートの config には provider が無い。管理画面は provider を
+        # 「無ければ openai」とみなして override を送らないので、ここで同じ既定値を補う。
+        if not config.get("provider"):
+            config["provider"] = "openai"
         # Keep source_slug in status only; analysis-core config schema doesn't accept it.
         config = _apply_overrides(config, payload.overrides)
+        config = apply_server_llm_settings(config)
         if input_limit_override is not None:
             config.setdefault("extraction", {})["limit"] = input_limit_override
+        # 新規作成と同じく、Web 経路では使わない umap_model.pkl を保存させない。
+        # 複製元の config ファイル（この設定より前に作ったレポートのもの）も、
+        # 埋め込み config から作った config も、ここで 1 回だけ設定する。
+        config = disable_umap_model_saving(config)
 
         # 複製元 config は (a) 既存 config ファイル、(b) hierarchical_result.json 埋め込みの
         # normalize 済み config（この場合 llm_grouping が値入り dict で混入する）のいずれか。
@@ -386,16 +532,15 @@ def duplicate_report(
 
         reuse_enabled = payload.reuse.enabled if payload.reuse is not None else True
         if reuse_enabled:
-            _ensure_source_artifacts(source_slug, REUSE_ARTIFACTS + ("hierarchical_status.json",))
+            usable = _ensure_source_artifacts(source_slug, REUSE_ARTIFACTS + ("hierarchical_status.json",))
 
             source_output_dir = settings.REPORT_DIR / source_slug
             for name in REUSE_ARTIFACTS:
-                src = source_output_dir / name
-                if src.exists():
-                    shutil.copy2(src, output_dir / name)
+                if name in usable:
+                    shutil.copy2(source_output_dir / name, output_dir / name)
 
             status_src = source_output_dir / "hierarchical_status.json"
-            if status_src.exists():
+            if "hierarchical_status.json" in usable:
                 # 入力 CSV をそのままコピーした場合だけ、記録上の入力名を新しい slug に読み替える。
                 # arguments から作り直した入力は中身が違うので、抽出からやり直させる。
                 renamed_input = (source_slug, new_slug) if input_copied else None
@@ -410,6 +555,8 @@ def duplicate_report(
                 target.unlink()
 
         add_new_report_to_status_from_config(new_slug, config, source_slug=source_slug)
+        if not input_copied:
+            report_status.add_report_warning(new_slug, SOURCE_INPUT_RECONSTRUCTED_WARNING)
         cleanup_on_failure = False
 
         try:

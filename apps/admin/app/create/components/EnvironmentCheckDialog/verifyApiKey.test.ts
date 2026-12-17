@@ -12,11 +12,11 @@ describe("verifyApiKey", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     // 環境変数をモック
-    process.env.NEXT_PUBLIC_ADMIN_API_KEY = "test-api-key";
+    process.env.ADMIN_API_KEY = "test-api-key";
   });
 
   afterEach(() => {
-    process.env.NEXT_PUBLIC_ADMIN_API_KEY = undefined;
+    process.env.ADMIN_API_KEY = undefined;
   });
 
   it("API検証が成功した場合、正常な結果を返すべき", async () => {
@@ -36,6 +36,7 @@ describe("verifyApiKey", () => {
     expect(fetch).toHaveBeenCalledWith("http://localhost:8000/admin/environment/verify?provider=openai", {
       method: "GET",
       cache: "no-store",
+      redirect: "error",
       headers: {
         "x-api-key": "test-api-key",
         "Content-Type": "application/json",
@@ -100,6 +101,7 @@ describe("verifyApiKey", () => {
     expect(fetch).toHaveBeenCalledWith("http://localhost:8000/admin/environment/verify?provider=openai", {
       method: "GET",
       cache: "no-store",
+      redirect: "error",
       headers: {
         "x-api-key": "test-api-key",
         "x-user-api-key": "user-test-key",

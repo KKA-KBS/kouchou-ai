@@ -1,16 +1,21 @@
 "use server";
 
-import { getApiBaseUrl } from "@/app/utils/api";
+import type { LLMGroupingOptions } from "@/app/create/types/llmGrouping";
+import { adminApiHeaders } from "@/app/utils/adminHeaders";
+import { ADMIN_API_KEY_MISSING_MESSAGE, getApiBaseUrl } from "@/app/utils/api";
 
 type DuplicateParams = {
   newSlug?: string;
   reuseEnabled: boolean;
+  // 再実行するステップで使うユーザー入力の API キー。本文ではなく x-user-api-key ヘッダーで送る
+  userApiKey?: string;
   overrides?: {
     question?: string;
     intro?: string;
     provider?: string;
     model?: string;
     cluster?: number[];
+    llm_grouping?: LLMGroupingOptions;
     prompt?: {
       extraction?: string;
       initial_labelling?: string;
@@ -25,7 +30,7 @@ type DuplicateResult = { success: true; slug: string } | { success: false; error
 export async function duplicateReport(sourceSlug: string, params: DuplicateParams): Promise<DuplicateResult> {
   const adminApiKey = process.env.ADMIN_API_KEY;
   if (!adminApiKey) {
-    throw new Error("ADMIN_API_KEY is not set");
+    throw new Error(ADMIN_API_KEY_MISSING_MESSAGE);
   }
   const encodedSourceSlug = encodeURIComponent(sourceSlug);
 
@@ -41,14 +46,19 @@ export async function duplicateReport(sourceSlug: string, params: DuplicateParam
     body.overrides = params.overrides;
   }
 
+  // 利用者とテナントを渡す。渡さないと API はテナントを決められず、複製元も複製先も正しく扱えない。
+  const headers: Record<string, string> = await adminApiHeaders();
+  if (params.userApiKey) {
+    headers["x-user-api-key"] = params.userApiKey;
+  }
+
   try {
     const response = await fetch(`${getApiBaseUrl()}/admin/reports/${encodedSourceSlug}/duplicate`, {
       method: "POST",
-      headers: {
-        "x-api-key": adminApiKey,
-        "Content-Type": "application/json",
-      },
+      headers,
       body: JSON.stringify(body),
+      // x-user-api-key は fetch のリダイレクトで外されないので、リダイレクト先へ鍵を転送しない
+      redirect: "error",
     });
 
     if (!response.ok) {

@@ -373,3 +373,268 @@ class TestSaveStatusAtomicity:
                 report_status.load_status()
 
         assert entered["value"] is True
+
+
+def _status_record(slug: str, status: str = "processing", tenant: str | None = None) -> dict:
+    record = {
+        "slug": slug,
+        "status": status,
+        "title": "t",
+        "description": "d",
+        "visibility": "unlisted",
+    }
+    if tenant:
+        record["tenant_id"] = tenant
+    return record
+
+
+class TestTenantScopedStatus:
+    """テナント付きキーは、そのテナントのコンテキストからだけ更新する。"""
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, tmp_path):
+        from src.tenant import current_tenant, reset_tenant, set_tenant
+
+        original = deepcopy(report_status._report_status)
+        report_status._report_status.clear()
+        state_file = tmp_path / "report_status.json"
+        token = set_tenant(None)
+        self._state_file = state_file
+        try:
+            with patch("src.services.report_status.STATE_FILE", state_file):
+                yield
+        finally:
+            reset_tenant(token)
+            if current_tenant() is not None:
+                set_tenant(None)
+            report_status._report_status.clear()
+            report_status._report_status.update(original)
+
+    def test_set_status_updates_only_the_current_tenant(self):
+        from src.tenant import reset_tenant, set_tenant
+
+        slug = "same-slug"
+        report_status._report_status[f"ashisuto:{slug}"] = _status_record(slug, tenant="ashisuto")
+        report_status._report_status[f"demo1:{slug}"] = _status_record(slug, tenant="demo1")
+
+        token = set_tenant("ashisuto")
+        try:
+            report_status.set_status(slug, "ready")
+        finally:
+            reset_tenant(token)
+
+        with pytest.raises(ValueError, match="not found in report status"):
+            report_status.set_status(slug, "error")
+
+        assert report_status._report_status[f"ashisuto:{slug}"]["status"] == "ready"
+        assert report_status._report_status[f"demo1:{slug}"]["status"] == "processing"
+        assert slug not in report_status._report_status
+
+    def test_token_usage_does_not_write_another_tenant(self):
+        from src.tenant import reset_tenant, set_tenant
+
+        slug = "same-slug"
+        report_status._report_status[f"ashisuto:{slug}"] = _status_record(slug, tenant="ashisuto")
+        report_status._report_status[f"demo1:{slug}"] = _status_record(slug, tenant="demo1")
+
+        report_status.update_token_usage(slug, 10)
+        assert "token_usage" not in report_status._report_status[f"ashisuto:{slug}"]
+        assert "token_usage" not in report_status._report_status[f"demo1:{slug}"]
+
+        token = set_tenant("demo1")
+        try:
+            report_status.update_token_usage(slug, 4, token_usage_input=1, token_usage_output=3)
+        finally:
+            reset_tenant(token)
+
+        assert "token_usage" not in report_status._report_status[f"ashisuto:{slug}"]
+        assert report_status._report_status[f"demo1:{slug}"]["token_usage"] == 4
+        assert report_status._report_status[f"demo1:{slug}"]["token_usage_input"] == 1
+
+    def test_processing_scopes_skip_mismatched_keys(self):
+        slug = "kept"
+        data = {
+            f"ashisuto:{slug}": _status_record(slug, tenant="ashisuto"),
+            "bare": _status_record("bare"),
+            "mismatch": _status_record("mismatch", tenant="ashisuto"),
+            "ready-one": _status_record("ready-one", status="ready", tenant="demo1"),
+        }
+        self._state_file.write_text(json.dumps(data), encoding="utf-8")
+
+        scopes = report_status.processing_report_scopes()
+
+        assert (slug, "ashisuto") in scopes
+        assert ("bare", None) in scopes
+        assert all(item[0] != "mismatch" for item in scopes)
+        assert all(item[0] != "ready-one" for item in scopes)
+
+
+class TestStatusPersistence:
+    """状態の変更は、タスクの入れ替えで消えないよう毎回ストレージに上げる"""
+
+    @pytest.fixture(autouse=True)
+    def _isolate(self, tmp_path):
+        original = deepcopy(report_status._report_status)
+        report_status._report_status.clear()
+        self._state_file = tmp_path / "report_status.json"
+        with patch("src.services.report_status.STATE_FILE", self._state_file):
+            yield
+        report_status._report_status.clear()
+        report_status._report_status.update(original)
+
+    def test_save_status_uploads_the_status_file(self):
+        report_status._report_status.update({"slug-a": _status_record("slug-a", status="ready")})
+
+        with patch("src.services.report_sync.ReportSyncService") as sync:
+            report_status.set_status("slug-a", ReportStatus.DELETED.value)
+
+        sync.return_value.sync_status_file_to_storage.assert_called_once_with(self._state_file)
+        assert json.loads(self._state_file.read_text(encoding="utf-8"))["slug-a"]["status"] == "deleted"
+
+    def test_save_status_keeps_local_file_when_upload_fails(self):
+        report_status._report_status.update({"slug-a": _status_record("slug-a", status="ready")})
+
+        with patch("src.services.report_sync.ReportSyncService", side_effect=RuntimeError("s3 down")):
+            report_status.set_status("slug-a", ReportStatus.DELETED.value)
+
+        assert json.loads(self._state_file.read_text(encoding="utf-8"))["slug-a"]["status"] == "deleted"
+
+    def test_slug_exists_in_any_tenant(self):
+        self._state_file.write_text(
+            json.dumps({"demo1:shared": _status_record("shared", status="ready", tenant="demo1")}),
+            encoding="utf-8",
+        )
+
+        assert report_status.slug_exists_in_any_tenant("shared") is True
+        assert report_status.slug_exists_in_any_tenant("other") is False
+
+
+class TestLegacyStatusEntries:
+    """古いバージョンで作られた report_status.json のエントリを読めること
+
+    v1.0.x の add_new_report_to_status は slug・status・title・description の 4 キーしか書かず、
+    v2.0.x も公開設定を切り替えない限り is_public をファイルに書かなかった。
+    このようなエントリが 1 件でもあると、一覧の読み込み全体が ValidationError で失敗していた。
+    """
+
+    # v1.0.0 の add_new_report_to_status が書く形（visibility も is_public も無い）
+    V1_ENTRY = {"slug": "v100a", "status": "ready", "title": "Q v100a", "description": "intro"}
+    # v2.0.0 で公開設定を切り替えたエントリ（is_public だけを持つ）
+    V2_ENTRY = {
+        "slug": "v200b",
+        "status": "ready",
+        "title": "Q v200b",
+        "description": "intro",
+        "is_pubcom": True,
+        "is_public": True,
+        "created_at": "2026-10-23T12:19:04.341019+00:00",
+    }
+    CURRENT_ENTRY = {
+        "slug": "v410a",
+        "status": "ready",
+        "title": "Q v410a",
+        "description": "intro",
+        "is_pubcom": True,
+        "visibility": "public",
+        "created_at": "2026-10-23T12:30:00+00:00",
+    }
+
+    @pytest.fixture(autouse=True)
+    def _reset_global(self):
+        original = deepcopy(report_status._report_status)
+        report_status._report_status.clear()
+        yield
+        report_status._report_status.clear()
+        report_status._report_status.update(original)
+
+    @pytest.fixture
+    def state_file(self, tmp_path, monkeypatch):
+        path = tmp_path / "report_status.json"
+        path.write_text(
+            json.dumps({"v100a": self.V1_ENTRY, "v200b": self.V2_ENTRY, "v410a": self.CURRENT_ENTRY}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(report_status, "STATE_FILE", path)
+        return path
+
+    def test_convert_entry_without_visibility_and_is_public_to_private(self):
+        """visibility も is_public も無いエントリは非公開として扱う"""
+        result = convert_old_format_status({"v100a": deepcopy(self.V1_ENTRY)})
+
+        assert result["v100a"]["visibility"] == ReportVisibility.PRIVATE.value
+
+    def test_load_status_as_reports_reads_v1_entry(self, state_file):
+        reports = {r.slug: r for r in report_status.load_status_as_reports()}
+
+        assert set(reports) == {"v100a", "v200b", "v410a"}
+        assert reports["v100a"].visibility == ReportVisibility.PRIVATE
+        assert reports["v200b"].visibility == ReportVisibility.PUBLIC
+        assert reports["v410a"].visibility == ReportVisibility.PUBLIC
+
+    def test_load_status_as_reports_skips_invalid_entry(self, tmp_path, monkeypatch):
+        """検証に通らないエントリが 1 件あっても、他のレポートは読める"""
+        path = tmp_path / "report_status.json"
+        broken = {
+            "slug": "broken",
+            "status": "unknown-status",
+            "title": "t",
+            "description": "d",
+            "visibility": "public",
+        }
+        path.write_text(json.dumps({"broken": broken, "v410a": self.CURRENT_ENTRY}), encoding="utf-8")
+        monkeypatch.setattr(report_status, "STATE_FILE", path)
+
+        warnings: list[str] = []
+        monkeypatch.setattr(report_status.logger, "warning", lambda msg, *a, **k: warnings.append(msg))
+
+        reports = report_status.load_status_as_reports(include_deleted=True)
+
+        assert [r.slug for r in reports] == ["v410a"]
+        assert any("broken" in w for w in warnings)
+        # 飛ばしたエントリは保存時に消えないよう、メモリ上の生データには残す
+        assert report_status._report_status["broken"]["status"] == "unknown-status"
+
+    def test_public_and_admin_endpoints_with_v1_entry(self, state_file, client, test_settings):
+        """v1 のエントリがあっても一覧・公開ページが 500 にならない"""
+        public_headers = {"x-api-key": test_settings.PUBLIC_API_KEY}
+        admin_headers = {"x-api-key": test_settings.ADMIN_API_KEY}
+
+        public_list = client.get("/reports", headers=public_headers)
+        assert public_list.status_code == 200
+        # 非公開扱いなので、公開一覧には出ない
+        assert [r["slug"] for r in public_list.json()] == ["v200b", "v410a"]
+
+        admin_list = client.get("/admin/reports", headers=admin_headers)
+        assert admin_list.status_code == 200
+        assert {r["slug"]: r["visibility"] for r in admin_list.json()}["v100a"] == "private"
+
+        # 他のレポートの公開ページは、成果物が無いので 404（500 ではない）
+        assert client.get("/reports/v410a", headers=public_headers).status_code == 404
+        # v1 のレポートは非公開扱いなので 404
+        response = client.get("/reports/v100a", headers=public_headers)
+        assert response.status_code == 404
+        assert response.json()["detail"] == "Report is private"
+
+    def test_recover_interrupted_reports_with_v1_entry(self, tmp_path, monkeypatch):
+        """v1 のエントリがあっても、起動時の復旧処理が processing のレポートを確定する"""
+        from src.services import report_launcher
+
+        report_dir = tmp_path / "reports"
+        report_dir.mkdir()
+        path = tmp_path / "report_status.json"
+        processing = {**self.CURRENT_ENTRY, "slug": "running", "status": "processing"}
+        path.write_text(json.dumps({"v100a": self.V1_ENTRY, "running": processing}), encoding="utf-8")
+        monkeypatch.setattr(report_status, "STATE_FILE", path)
+        monkeypatch.setattr(report_launcher.settings, "REPORT_DIR", report_dir)
+
+        class DummyReportSyncService:
+            def sync_status_file_to_storage(self):
+                return True
+
+        monkeypatch.setattr(report_launcher, "ReportSyncService", DummyReportSyncService)
+
+        report_launcher.recover_interrupted_reports()
+
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert saved["running"]["status"] == "error"
+        assert saved["v100a"]["status"] == "ready"

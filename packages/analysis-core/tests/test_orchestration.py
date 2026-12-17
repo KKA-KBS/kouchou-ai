@@ -75,7 +75,7 @@ class TestInitialization:
         )
 
         specs = get_specs()
-        assert len(specs) == 9
+        assert len(specs) == 11
         step_names = [s["step"] for s in specs]
         assert "extraction" in step_names
         assert "embedding" in step_names
@@ -114,6 +114,68 @@ class TestInitialization:
 
         assert "hierarchical_clustering" in config
         assert config["hierarchical_clustering"]["cluster_nums"] is None
+
+    @pytest.mark.parametrize("analysis_mode", ["hierarchical", "llm_grouping"])
+    def test_initialization_llm_steps_inherit_global_model(self, tmp_path, analysis_mode):
+        """全体の model を、LLM を使う全ステップが引き継ぐ（llm_grouping だけ gpt-4o-mini に固定されていた）。"""
+        from analysis_core.core import get_specs, initialization
+
+        config_path = tmp_path / "job.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "input": "test",
+                    "question": "Test?",
+                    "provider": "local",
+                    "model": "gemma-4-31B-it",
+                    "analysis_mode": analysis_mode,
+                }
+            )
+        )
+        input_dir = tmp_path / "inputs"
+        input_dir.mkdir()
+
+        config = initialization(
+            config_path=config_path,
+            skip_interaction=True,
+            output_base_dir=tmp_path / "outputs",
+            input_base_dir=input_dir,
+        )
+
+        llm_steps = [spec["step"] for spec in get_specs() if spec.get("use_llm")]
+        assert llm_steps
+        for step in llm_steps:
+            assert config[step]["model"] == "gemma-4-31B-it", step
+
+    def test_initialization_llm_grouping_step_model_overrides_global(self, tmp_path):
+        """ステップに model を書いた場合は、そちらが優先される。"""
+        from analysis_core.core import initialization
+
+        config_path = tmp_path / "job.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "input": "test",
+                    "question": "Test?",
+                    "provider": "local",
+                    "model": "gemma-4-31B-it",
+                    "analysis_mode": "llm_grouping",
+                    "llm_grouping": {"model": "gemma-4-12B"},
+                }
+            )
+        )
+        input_dir = tmp_path / "inputs"
+        input_dir.mkdir()
+
+        config = initialization(
+            config_path=config_path,
+            skip_interaction=True,
+            output_base_dir=tmp_path / "outputs",
+            input_base_dir=input_dir,
+        )
+
+        assert config["llm_grouping"]["model"] == "gemma-4-12B"
+        assert config["extraction"]["model"] == "gemma-4-31B-it"
 
     def test_initialization_force_flag(self, tmp_path):
         """Test that force flag is set in config."""
@@ -404,6 +466,51 @@ class TestInitialization:
         assert plan_by_step["extraction"]["run"] is False
         assert plan_by_step["embedding"]["run"] is True
 
+    @pytest.mark.parametrize("provider_entry", [{}, {"provider": None}], ids=["missing", "null"])
+    def test_initialization_defaults_missing_provider_to_openai(self, tmp_path, monkeypatch, provider_entry):
+        """provider の無い古い config（v2.0.x の API が作ったもの）は openai として扱う
+
+        provider が無いまま status に "provider": None を書くと、ステップに渡る config の
+        provider が None になり、LLM 呼び出しが「Unknown provider: None」で失敗していた。
+        """
+        from analysis_core.compat import create_step_context_from_config
+        from analysis_core.core import initialization
+
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+        config_path = tmp_path / "legacy_job.json"
+        # v2.0.0 の API の _build_config が書く形（provider キーが無い）を最小化したもの
+        config_path.write_text(
+            json.dumps(
+                {
+                    "name": "legacy_job",
+                    "input": "legacy_job",
+                    "question": "Q",
+                    "intro": "intro",
+                    "model": "gpt-4o-mini",
+                    "is_pubcom": True,
+                    "extraction": {"prompt": "e", "workers": 2, "limit": 60},
+                    "hierarchical_clustering": {"cluster_nums": [3, 6]},
+                    **provider_entry,
+                }
+            ),
+            encoding="utf-8",
+        )
+        input_dir = tmp_path / "inputs"
+        output_dir = tmp_path / "outputs"
+        input_dir.mkdir()
+
+        config = initialization(
+            config_path=config_path,
+            skip_interaction=True,
+            output_base_dir=output_dir,
+            input_base_dir=input_dir,
+        )
+
+        assert config["provider"] == "openai"
+        status = json.loads((output_dir / "legacy_job" / "hierarchical_status.json").read_text(encoding="utf-8"))
+        assert status["provider"] == "openai"
+        assert create_step_context_from_config(config, output_base_dir=output_dir).provider == "openai"
+
 
 class TestValidateApiKeys:
     """Test API key validation."""
@@ -480,6 +587,297 @@ class TestValidateApiKeys:
 
         with pytest.raises(RuntimeError, match="Unknown provider"):
             validate_api_keys("unknown_provider")
+
+
+AZURE_CHAT_ENV = {
+    "AZURE_CHATCOMPLETION_ENDPOINT": "https://chat.invalid",
+    "AZURE_CHATCOMPLETION_DEPLOYMENT_NAME": "chat-deployment",
+    "AZURE_CHATCOMPLETION_API_KEY": "chat-key",
+    "AZURE_CHATCOMPLETION_VERSION": "2024-06-01",
+}
+AZURE_EMBEDDING_ENV = {
+    "AZURE_EMBEDDING_ENDPOINT": "https://embedding.invalid",
+    "AZURE_EMBEDDING_DEPLOYMENT_NAME": "embedding-deployment",
+    "AZURE_EMBEDDING_API_KEY": "embedding-key",
+    "AZURE_EMBEDDING_VERSION": "2024-06-01",
+}
+
+
+def _set_azure_env(monkeypatch, *, embedding: dict[str, str] | None = None):
+    """Chat の 4 変数だけを設定する。埋め込み側は空文字にして .env からの読み込みも防ぐ。"""
+    for key, value in AZURE_CHAT_ENV.items():
+        monkeypatch.setenv(key, value)
+    for key in AZURE_EMBEDDING_ENV:
+        monkeypatch.setenv(key, (embedding or {}).get(key, ""))
+    monkeypatch.setenv("USER_API_KEY", "")
+
+
+class TestValidateEmbeddingKeys:
+    """埋め込みを API で行う時の、開始前の環境変数チェック。"""
+
+    def test_azure_without_embedding_env_fails(self, monkeypatch):
+        from analysis_core.core.orchestration import validate_embedding_keys
+
+        _set_azure_env(monkeypatch)
+
+        with pytest.raises(RuntimeError, match="AZURE_EMBEDDING_ENDPOINT") as excinfo:
+            validate_embedding_keys("azure", is_embedded_at_local=False)
+        message = str(excinfo.value)
+        for key in AZURE_EMBEDDING_ENV:
+            assert key in message
+        assert "is_embedded_at_local" in message
+
+    def test_azure_with_embedding_env_passes(self, monkeypatch):
+        from analysis_core.core.orchestration import validate_embedding_keys
+
+        _set_azure_env(monkeypatch, embedding=AZURE_EMBEDDING_ENV)
+
+        validate_embedding_keys("azure", is_embedded_at_local=False)
+
+    def test_azure_user_api_key_replaces_embedding_api_key(self, monkeypatch):
+        from analysis_core.core.orchestration import validate_embedding_keys
+
+        _set_azure_env(monkeypatch, embedding={**AZURE_EMBEDDING_ENV, "AZURE_EMBEDDING_API_KEY": ""})
+
+        validate_embedding_keys("azure", is_embedded_at_local=False, user_api_key="user-key")
+        with pytest.raises(RuntimeError, match="AZURE_EMBEDDING_API_KEY"):
+            validate_embedding_keys("azure", is_embedded_at_local=False)
+
+    def test_local_embedding_needs_no_provider_env(self, monkeypatch):
+        from analysis_core.core.orchestration import validate_embedding_keys
+
+        _set_azure_env(monkeypatch)
+
+        validate_embedding_keys("azure", is_embedded_at_local=True)
+        validate_embedding_keys("openrouter", is_embedded_at_local=True)
+
+    def test_openrouter_without_local_embedding_fails(self):
+        from analysis_core.core.orchestration import validate_embedding_keys
+
+        with pytest.raises(RuntimeError, match="is_embedded_at_local"):
+            validate_embedding_keys("openrouter", is_embedded_at_local=False)
+
+    def test_other_providers_reuse_chat_credentials(self):
+        from analysis_core.core.orchestration import validate_embedding_keys
+
+        for provider in ("openai", "gemini", "local"):
+            validate_embedding_keys(provider, is_embedded_at_local=False)
+
+
+class TestInitializationEmbeddingKeys:
+    """initialization / from_dict は、埋め込みを実行する計画の時だけ埋め込み側も開始前に確かめる。"""
+
+    @staticmethod
+    def _write_config(tmp_path, **overrides):
+        config_path = tmp_path / "job.json"
+        config_path.write_text(
+            json.dumps({"input": "test", "question": "Test?", "provider": "azure", **overrides}),
+            encoding="utf-8",
+        )
+        (tmp_path / "inputs").mkdir(exist_ok=True)
+        return config_path
+
+    def test_azure_without_embedding_env_fails_before_running(self, tmp_path, monkeypatch):
+        from analysis_core.core import initialization
+
+        _set_azure_env(monkeypatch)
+        config_path = self._write_config(tmp_path, is_embedded_at_local=False)
+
+        with pytest.raises(RuntimeError, match="AZURE_EMBEDDING_"):
+            initialization(
+                config_path=config_path,
+                skip_interaction=True,
+                output_base_dir=tmp_path / "outputs",
+                input_base_dir=tmp_path / "inputs",
+            )
+        # 開始前に止まるので、running の状態は書かれない
+        assert not (tmp_path / "outputs" / "job" / "hierarchical_status.json").exists()
+
+    def test_azure_with_local_embedding_passes(self, tmp_path, monkeypatch):
+        from analysis_core.core import initialization
+
+        _set_azure_env(monkeypatch)
+        config_path = self._write_config(tmp_path, is_embedded_at_local=True)
+
+        config = initialization(
+            config_path=config_path,
+            skip_interaction=True,
+            output_base_dir=tmp_path / "outputs",
+            input_base_dir=tmp_path / "inputs",
+        )
+        assert next(step for step in config["plan"] if step["step"] == "embedding")["run"] is True
+
+    def test_azure_only_other_step_does_not_need_embedding_env(self, tmp_path, monkeypatch):
+        from analysis_core.core import initialization
+
+        _set_azure_env(monkeypatch)
+        config_path = self._write_config(tmp_path, is_embedded_at_local=False)
+
+        config = initialization(
+            config_path=config_path,
+            skip_interaction=True,
+            output_base_dir=tmp_path / "outputs",
+            input_base_dir=tmp_path / "inputs",
+            only="extraction",
+        )
+        assert next(step for step in config["plan"] if step["step"] == "embedding")["run"] is False
+
+    def test_validation_disabled_skips_embedding_check(self, tmp_path, monkeypatch):
+        from analysis_core.core import initialization
+
+        _set_azure_env(monkeypatch)
+        config_path = self._write_config(tmp_path, is_embedded_at_local=False)
+
+        initialization(
+            config_path=config_path,
+            skip_interaction=True,
+            output_base_dir=tmp_path / "outputs",
+            input_base_dir=tmp_path / "inputs",
+            validate_api_keys_early=False,
+        )
+
+    def test_from_dict_azure_without_embedding_env_fails(self, tmp_path, monkeypatch):
+        from analysis_core import PipelineOrchestrator
+
+        _set_azure_env(monkeypatch)
+
+        with pytest.raises(RuntimeError, match="AZURE_EMBEDDING_"):
+            PipelineOrchestrator.from_dict(
+                config={"name": "demo", "input": "demo", "question": "Test?", "provider": "azure"},
+                output_dir="demo",
+                output_base_dir=tmp_path / "outputs",
+                input_base_dir=tmp_path / "inputs",
+            )
+
+    def test_from_dict_skips_check_when_embedding_does_not_run(self, tmp_path, monkeypatch):
+        from analysis_core import PipelineOrchestrator
+
+        _set_azure_env(monkeypatch)
+        plan = [{"step": "embedding", "run": False, "reason": "nothing changed"}]
+
+        orchestrator = PipelineOrchestrator.from_dict(
+            config={"name": "demo", "input": "demo", "question": "Test?", "provider": "azure", "plan": plan},
+            output_dir="demo",
+            output_base_dir=tmp_path / "outputs",
+            input_base_dir=tmp_path / "inputs",
+        )
+        assert orchestrator.get_plan() == plan
+
+    def test_from_dict_reads_user_api_key_from_env_like_initialization(self, tmp_path, monkeypatch):
+        """from_dict も initialization と同じく、config に無ければ環境変数 USER_API_KEY を鍵として使う。"""
+        from analysis_core import PipelineOrchestrator
+
+        _set_azure_env(
+            monkeypatch,
+            embedding={**AZURE_EMBEDDING_ENV, "AZURE_EMBEDDING_API_KEY": ""},
+        )
+        monkeypatch.setenv("AZURE_CHATCOMPLETION_API_KEY", "")
+        config = {"name": "demo", "input": "demo", "question": "Test?", "provider": "azure"}
+
+        with pytest.raises(RuntimeError, match="AZURE_CHATCOMPLETION_API_KEY"):
+            PipelineOrchestrator.from_dict(
+                config=dict(config),
+                output_dir="demo",
+                output_base_dir=tmp_path / "outputs",
+                input_base_dir=tmp_path / "inputs",
+            )
+
+        monkeypatch.setenv("USER_API_KEY", "user-key-from-env")
+        PipelineOrchestrator.from_dict(
+            config=dict(config),
+            output_dir="demo",
+            output_base_dir=tmp_path / "outputs",
+            input_base_dir=tmp_path / "inputs",
+        )
+
+    def test_plan_treats_omitted_steps_as_running_like_workflow(self):
+        """run_workflow は run: false と明示したステップだけを飛ばす。計画の判定も、計画に無いステップは実行するとみなす。"""
+        from analysis_core.core.orchestration import (
+            get_specs_path_for_mode,
+            load_specs,
+            plan_requires_api_key,
+            plan_runs_step,
+        )
+
+        specs = load_specs(get_specs_path_for_mode("hierarchical"))
+        partial = [{"step": "extraction", "run": True}]
+        assert plan_runs_step(partial, "embedding") is True
+        assert plan_runs_step([{"step": "embedding", "run": False}], "embedding") is False
+        assert plan_runs_step([{"step": "embedding", "run": True}], "embedding") is True
+        # API を呼ばないステップだけが書かれた計画でも、書かれていない extraction などは実行される
+        assert plan_requires_api_key([{"step": "hierarchical_aggregation", "run": True}], specs) is True
+        all_api_steps_off = [
+            {"step": spec["step"], "run": False}
+            for spec in specs
+            if spec.get("use_llm", False) or spec["step"] == "embedding"
+        ]
+        assert plan_requires_api_key(all_api_steps_off, specs) is False
+
+    def test_from_dict_partial_plan_checks_embedding_env(self, tmp_path, monkeypatch):
+        """計画に embedding が無くても workflow では実行されるので、埋め込み側も開始前に確かめる。"""
+        from analysis_core import PipelineOrchestrator
+
+        _set_azure_env(monkeypatch)
+
+        with pytest.raises(RuntimeError, match="AZURE_EMBEDDING_"):
+            PipelineOrchestrator.from_dict(
+                config={
+                    "name": "demo",
+                    "input": "demo",
+                    "question": "Test?",
+                    "provider": "azure",
+                    "plan": [{"step": "extraction", "run": True}],
+                },
+                output_dir="demo",
+                output_base_dir=tmp_path / "outputs",
+                input_base_dir=tmp_path / "inputs",
+            )
+
+    @staticmethod
+    def _use_dotenv_with_user_api_key(tmp_path, monkeypatch):
+        """USER_API_KEY を作業ディレクトリの .env にだけ置く。
+
+        services.llm は import 時に .env を読むが、import した時の作業ディレクトリが違えば
+        この .env は読まれていない。先に import してから作業ディレクトリを移り、その状態を作る。
+        """
+        import analysis_core.services.llm  # noqa: F401
+
+        project = tmp_path / "project"
+        project.mkdir()
+        (project / ".env").write_text("USER_API_KEY=user-key-from-dotenv\n", encoding="utf-8")
+        monkeypatch.chdir(project)
+        # setenv してから delenv すると、.env から読み込まれた値もテスト後に消える
+        monkeypatch.setenv("USER_API_KEY", "placeholder")
+        monkeypatch.delenv("USER_API_KEY")
+        monkeypatch.setenv("OPENAI_API_KEY", "")
+
+    def test_from_dict_reads_user_api_key_from_dotenv(self, tmp_path, monkeypatch):
+        """.env にだけ USER_API_KEY がある時も、開始前の検査で止めない（ステップは .env の鍵で動く）。"""
+        from analysis_core import PipelineOrchestrator
+
+        self._use_dotenv_with_user_api_key(tmp_path, monkeypatch)
+
+        PipelineOrchestrator.from_dict(
+            config={"name": "demo", "input": "demo", "question": "Test?", "provider": "openai"},
+            output_dir="demo",
+            output_base_dir=tmp_path / "outputs",
+            input_base_dir=tmp_path / "inputs",
+        )
+
+    def test_initialization_reads_user_api_key_from_dotenv(self, tmp_path, monkeypatch):
+        """initialization も同じく、.env の USER_API_KEY を開始前の検査で使う。"""
+        from analysis_core.core import initialization
+
+        self._use_dotenv_with_user_api_key(tmp_path, monkeypatch)
+        config_path = self._write_config(tmp_path, provider="openai")
+
+        config = initialization(
+            config_path=config_path,
+            skip_interaction=True,
+            output_base_dir=tmp_path / "outputs",
+            input_base_dir=tmp_path / "inputs",
+        )
+        assert "user_api_key" not in config
 
 
 class TestValidateConfig:
@@ -599,11 +997,12 @@ class TestDecideWhatToRun:
 
         plan = decide_what_to_run(config, None, specs, tmp_path)
 
-        # All steps run on first execution, except the opt-in opinion classification
-        assert len(plan) == 9
+        # All steps run on first execution, except the opt-in per-opinion steps
+        opt_in = {"opinion_classification", "opinion_stance", "opinion_novelty"}
+        assert len(plan) == 11
         by_step = {step["step"]: step for step in plan}
-        assert by_step["opinion_classification"]["run"] is False
-        assert all(step["run"] for step in plan if step["step"] != "opinion_classification")
+        assert all(by_step[step]["run"] is False for step in opt_in)
+        assert all(step["run"] for step in plan if step["step"] not in opt_in)
 
     def test_decide_skip_html(self, tmp_path):
         """Test that visualization step is skipped with without-html."""
@@ -648,7 +1047,6 @@ class TestPipelineOrchestrator:
 
         assert orchestrator.config == config
         assert orchestrator.output_base_dir == tmp_path
-        assert len(orchestrator.steps) == 9
 
     def test_orchestrator_from_config(self, tmp_path):
         """Test orchestrator creation from config file."""
@@ -680,26 +1078,6 @@ class TestPipelineOrchestrator:
         assert orchestrator.config["input"] == "test"
         assert orchestrator.config["question"] == "Test?"
         assert "plan" in orchestrator.config
-
-    def test_orchestrator_register_step(self, tmp_path):
-        """Test registering a custom step."""
-        from analysis_core import PipelineOrchestrator
-
-        config = {
-            "input": "test",
-            "question": "Test?",
-            "output_dir": "test",
-        }
-
-        orchestrator = PipelineOrchestrator(config=config, output_base_dir=tmp_path)
-
-        def custom_step(config):
-            pass
-
-        orchestrator.register_step("custom", custom_step)
-
-        assert "custom" in orchestrator._step_functions
-        assert orchestrator._step_functions["custom"] is custom_step
 
     def test_orchestrator_get_plan(self, tmp_path):
         """Test getting execution plan."""
@@ -1109,27 +1487,6 @@ class TestPipelineOrchestrator:
         assert status_data["total_token_usage"] == 9
         assert status_data["token_usage_input"] == 4
         assert status_data["token_usage_output"] == 5
-
-
-def test_run_step_preserves_unknown_cost(monkeypatch):
-    from analysis_core.core import orchestration
-
-    updates = []
-    monkeypatch.setattr(
-        orchestration,
-        "update_status",
-        lambda config, status, output_dir: (updates.append(status), config.update(status)),
-    )
-    config = {
-        "provider": "unknown",
-        "model": "new",
-        "token_usage_input": 10,
-        "token_usage_output": 10,
-        "plan": [{"step": "test", "run": True}],
-        "test": {},
-    }
-    orchestration.run_step("test", lambda config: None, config, pricing_calculator=lambda *args: None)
-    assert updates[-1]["estimated_cost"] is None
 
 
 class TestTokenUsageCarryOver:

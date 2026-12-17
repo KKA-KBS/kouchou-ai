@@ -5,12 +5,15 @@ import threading
 from datetime import UTC, datetime
 
 import requests
+from pydantic import ValidationError
 
 from src.config import settings
 from src.schemas.admin_report import ReportInput
 from src.schemas.report import AnalysisData, Report, ReportStatus, ReportVisibility
 from src.schemas.report_config import ReportConfigUpdate
 from src.services.llm_pricing import LLMPricing
+from src.services.report_sync import ReportSyncService
+from src.tenant import current_tenant
 
 # ロガーの設定
 logger = logging.getLogger("uvicorn")
@@ -20,13 +23,81 @@ _lock = threading.RLock()
 _report_status = {}
 
 
+class StatusStorageSyncError(Exception):
+    """report_status.json のストレージへの同期に失敗したことを表す例外"""
+
+
+def _status_key(slug: str) -> str:
+    """今のテナントに属するキーだけを返す。
+
+    テナントが空のときはスラッグそのもの。記録を走査して他テナントのキーは作らない。
+    """
+    tenant = current_tenant()
+    return f"{tenant}:{slug}" if tenant else slug
+
+
+def _stamp_tenant(record: dict) -> dict:
+    tenant = current_tenant()
+    if tenant:
+        record["tenant_id"] = tenant
+    return record
+
+
+def _stored_key(slug: str) -> str | None:
+    """今のテナントのキーが辞書にあればそれを返す。無ければ None。"""
+    key = _status_key(slug)
+    if key not in _report_status:
+        return None
+    return key
+
+
+def processing_report_scopes() -> list[tuple[str, str | None]]:
+    """起動時復旧の対象。(slug, tenant_id)。tenant_id が無いレコードは None。
+
+    キーが「そのレコード自身のテナント + slug」と一致するものだけ返す。
+    一致しない記録は、別テナントのエントリを更新しないよう除外する。
+    """
+    load_status()
+    scopes: list[tuple[str, str | None]] = []
+    with _lock:
+        items = list(_report_status.items())
+    for key, report in items:
+        if report.get("status") != ReportStatus.PROCESSING.value:
+            continue
+        slug = report.get("slug")
+        if not isinstance(slug, str) or not slug:
+            continue
+        tenant_id = report.get("tenant_id")
+        if not isinstance(tenant_id, str) or not tenant_id:
+            tenant_id = None
+        expected = f"{tenant_id}:{slug}" if tenant_id else slug
+        if key != expected:
+            logger.error(f"Skip recovery for {slug}: status key {key!r} does not match tenant {tenant_id!r}")
+            continue
+        scopes.append((slug, tenant_id))
+    return scopes
+
+
+def _visible(report: dict) -> bool:
+    tenant = current_tenant()
+    if not tenant:
+        return True
+    return report.get("tenant_id") == tenant
+
+
 # FIXME: report_status.jsonのフォーマット変更に対応するためのコード。広聴AIをver3.0にした段階で削除する。
 # https://github.com/digitaldemocracy2030/kouchou-ai/issues/507
 def convert_old_format_status(status: dict) -> dict:
     """旧形式のレポートのステータスを新形式に変換する
     旧形式では公開/非公開をis_publicで管理していたが、新形式ではvisibilityで管理している
+
+    v1.0.x のエントリ（と、v2.0.x で公開設定を一度も切り替えていないエントリ）は
+    visibility も is_public も持たない。visibility は必須項目なので、補わないと一覧の
+    読み込み全体が失敗する。公開範囲が記録されていないので、非公開として扱う。
     """
     for slug, report_status in status.items():
+        if not isinstance(report_status, dict):
+            continue
         if "slug" not in report_status:
             report_status["slug"] = slug
 
@@ -36,6 +107,8 @@ def convert_old_format_status(status: dict) -> dict:
             )
             report_status.pop("is_public")
             status[slug] = report_status
+        elif "visibility" not in report_status:
+            report_status["visibility"] = ReportVisibility.PRIVATE.value
     return status
 
 
@@ -64,7 +137,17 @@ def load_status_as_reports(include_deleted: bool = False) -> list[Report]:
         except json.JSONDecodeError:
             _report_status = {}
 
-        reports = [Report(**report) for report in _report_status.values()]
+        # 1 件の不正なエントリで一覧全体（と公開ページ・起動時の復旧）を失敗させないよう、
+        # 検証に通らないエントリは警告して飛ばす。保存時に消えないよう、生データは書き換えない。
+        # 今のテナントの記録だけを返す（tenant_id は Report の項目ではないので外す）。
+        reports = []
+        for key, report in _report_status.items():
+            if not isinstance(report, dict) or not _visible(report):
+                continue
+            try:
+                reports.append(Report(**{k: v for k, v in report.items() if k != "tenant_id"}))
+            except (ValidationError, TypeError) as e:
+                logger.warning(f"Skipping invalid report status entry {key!r}: {e}")
 
         if not include_deleted:
             reports = [report for report in reports if report.status != ReportStatus.DELETED]
@@ -91,10 +174,39 @@ def save_status() -> None:
                 tmp_path.unlink()
             raise
 
+        # 削除・公開範囲・タイトルの変更も、タスクの入れ替えで消えないよう毎回ストレージに上げる。
+        # 古い内容で新しい内容を上書きしないよう、ロックの中で上げる。
+        try:
+            from src.services import report_sync
+
+            report_sync.ReportSyncService().sync_status_file_to_storage(STATE_FILE)
+        except Exception as e:
+            logger.error(f"Failed to sync report status to storage: {e}")
+
+
+def sync_status_to_storage() -> None:
+    """report_status.json をストレージ（Azure Blob 等）へ同期する
+
+    ローカルが一時的なファイルシステムの運用では、起動時にストレージ上の
+    report_status.json が正として復元される。公開範囲の変更や削除をここで
+    同期しないと、再起動で元の状態（公開・未削除）に戻ってしまう。
+    _lock 内で呼ぶことで、並行する更新より古い内容が後から上書きアップロードされないようにする。
+
+    Raises:
+        StatusStorageSyncError: アップロードに失敗した場合
+    """
+    with _lock:
+        try:
+            synced = ReportSyncService().sync_status_file_to_storage()
+        except Exception as e:
+            raise StatusStorageSyncError(f"Failed to sync report status to storage: {e}") from e
+        if not synced:
+            raise StatusStorageSyncError("Failed to sync report status to storage")
+
 
 def add_new_report_to_status(report_input: ReportInput) -> None:
     with _lock:
-        _report_status[report_input.input] = {
+        _report_status[_status_key(report_input.input)] = _stamp_tenant({
             "slug": report_input.input,
             "source_slug": None,
             "status": "processing",
@@ -109,13 +221,13 @@ def add_new_report_to_status(report_input: ReportInput) -> None:
             "estimated_cost": None,  # 推定コストを初期化
             "provider": None,  # LLMプロバイダーを初期化
             "model": None,  # LLMモデルを初期化
-        }
+        })
         save_status()
 
 
 def add_new_report_to_status_from_config(slug: str, config: dict, source_slug: str | None = None) -> None:
     with _lock:
-        _report_status[slug] = {
+        _report_status[_status_key(slug)] = _stamp_tenant({
             "slug": slug,
             "source_slug": source_slug,
             "status": "processing",
@@ -130,33 +242,126 @@ def add_new_report_to_status_from_config(slug: str, config: dict, source_slug: s
             "estimated_cost": None,
             "provider": config.get("provider"),
             "model": config.get("model"),
-        }
+        })
         save_status()
+
+
+def rebuild_status_from_storage_if_empty() -> int:
+    """ステータスファイルが無いとき、ストレージのレポートから記録を作り直す。
+
+    設定と結果がそろっているレポートを完了として戻す。公開範囲、タイトルの編集、
+    トークン使用量は残っていないので、限定公開・設定の質問文・0 で戻す。
+    戻した件数を返す。記録が1件でもあれば何もしない。
+    """
+    from src.services.storage import S3StorageService, get_storage_service
+
+    load_status()
+    with _lock:
+        if _report_status:
+            return 0
+    storage_service = get_storage_service()
+    if not isinstance(storage_service, S3StorageService):
+        return 0
+
+    reports = storage_service.list_reports_of_all_tenants()
+    if not reports:
+        return 0
+    with _lock:
+        for report in reports:
+            config = report["config"]
+            _report_status[f"{report['tenant_id']}:{report['slug']}"] = {
+                "slug": report["slug"],
+                "source_slug": None,
+                "status": ReportStatus.READY.value,
+                "title": config.get("question", ""),
+                "description": config.get("intro", ""),
+                "is_pubcom": config.get("is_pubcom", False),
+                "visibility": ReportVisibility.UNLISTED.value,
+                "created_at": report["created_at"],
+                "token_usage": 0,
+                "token_usage_input": 0,
+                "token_usage_output": 0,
+                "estimated_cost": None,
+                "provider": config.get("provider"),
+                "model": config.get("model"),
+                "tenant_id": report["tenant_id"],
+            }
+        save_status()
+    logger.warning(f"ステータスファイルが無かったため、ストレージから {len(reports)} 件のレポートを戻しました")
+    return len(reports)
 
 
 def slug_exists(slug: str) -> bool:
     load_status()
-    return slug in _report_status
+    return _status_key(slug) in _report_status
+
+
+def slug_exists_in_any_tenant(slug: str) -> bool:
+    """どのテナントかを問わず、この slug の記録があるか
+
+    ローカルのレポートディレクトリはテナントで分かれていない。slug をテナントをまたいで
+    一意にしておかないと、再起動後に別テナントの成果物を手元のファイルとして読んでしまう。
+    """
+    load_status()
+    with _lock:
+        return any(report.get("slug") == slug for report in _report_status.values())
 
 
 def delete_report_from_status(slug: str) -> None:
     with _lock:
-        if slug in _report_status:
-            del _report_status[slug]
+        key = _status_key(slug)
+        if key in _report_status:
+            del _report_status[key]
             save_status()
 
 
 def set_status(slug: str, status: str) -> None:
     with _lock:
-        if slug not in _report_status:
+        key = _stored_key(slug)
+        if key is None:
             raise ValueError(f"slug {slug} not found in report status")
-        _report_status[slug]["status"] = status
+        _report_status[key]["status"] = status
         save_status()
+
+
+def set_status_unless_deleted(slug: str, status: str) -> bool:
+    """削除済み (deleted) でなければ status を書き換え、書き換えたかを返す
+
+    analysis-core の終了を監視する側（生成・再集計の完了時）が使う。実行中に管理画面から
+    削除されたレポートを完了時に ready / error へ上書きすると、削除前の公開状態のまま
+    一覧に復活するため、確認と書き換えを同じロック内で行い、deleted は保つ。
+    """
+    with _lock:
+        key = _stored_key(slug)
+        if key is None:
+            raise ValueError(f"slug {slug} not found in report status")
+        if _report_status[key].get("status") == ReportStatus.DELETED.value:
+            logger.info(f"Skip status update to {status} for {slug}: report is deleted")
+            return False
+        _report_status[key]["status"] = status
+        save_status()
+        return True
 
 
 def get_status(slug: str) -> str:
     with _lock:
-        return _report_status.get(slug, {}).get("status", "undefined")
+        return _report_status.get(_status_key(slug), {}).get("status", "undefined")
+
+
+def add_report_warning(slug: str, code: str) -> None:
+    """レポートの status に警告コードを追記する（同じコードは重ねない）
+
+    レポートは作成できたが、結果が利用者の想定と違いうること（例: 複製元の入力を作り直した）を残す。
+    """
+    with _lock:
+        key = _stored_key(slug)
+        if key is None:
+            logger.warning(f"slug {slug} not found in report status when adding warning {code}")
+            return
+        warnings = _report_status[key].setdefault("warnings", [])
+        if code not in warnings:
+            warnings.append(code)
+        save_status()
 
 
 def invalidate_report_cache(slug: str) -> None:
@@ -185,16 +390,45 @@ def invalidate_report_cache(slug: str) -> None:
         logger.error(f"Failed to call revalidate API for {slug}: {e}")
 
 
+def _sync_status_and_invalidate(slug: str) -> None:
+    """status の変更をストレージへ同期し、public-viewer のキャッシュを破棄する
+
+    同期に失敗しても（StatusStorageSyncError を投げても）ローカルの変更は有効なので、
+    キャッシュは必ず破棄する。
+    """
+    try:
+        sync_status_to_storage()
+    finally:
+        invalidate_report_cache(slug)
+
+
+def mark_report_deleted(slug: str) -> None:
+    """レポートを削除済みにし、ストレージへ同期して public-viewer のキャッシュを破棄する
+
+    ストレージへ同期しないと、再起動時の復元で削除が取り消される。キャッシュを破棄しないと、
+    公開中だったレポートのページが削除後も ISR のキャッシュから配信され続ける。
+
+    Raises:
+        ValueError: 指定されたスラッグのレポートが存在しない場合
+        StatusStorageSyncError: ストレージへの同期に失敗した場合
+    """
+    set_status(slug, ReportStatus.DELETED.value)
+    _sync_status_and_invalidate(slug)
+
+
 def update_report_visibility_state(slug: str, new_visibility: ReportVisibility) -> str:
     with _lock:
-        if slug not in _report_status:
+        key = _stored_key(slug)
+        if key is None:
             raise ValueError(f"slug {slug} not found in report status")
         # enumの値を文字列に変換して保存
-        _report_status[slug]["visibility"] = new_visibility.value
+        _report_status[key]["visibility"] = new_visibility.value
 
         save_status()
-    invalidate_report_cache(slug)
-    return _report_status[slug]["visibility"]
+        visibility = _report_status[key]["visibility"]
+    # revalidate の HTTP 呼び出しで status のロックを塞がないよう、ロックの外で行う
+    _sync_status_and_invalidate(slug)
+    return visibility
 
 
 def update_token_usage(
@@ -219,24 +453,25 @@ def update_token_usage(
         ValueError: 指定されたスラッグのレポートが存在しない場合
     """
     with _lock:
-        if slug not in _report_status:
+        key = _stored_key(slug)
+        if key is None:
             logger.warning(f"slug {slug} not found in report status when updating token usage")
             return
 
-        _report_status[slug]["token_usage"] = token_usage
+        _report_status[key]["token_usage"] = token_usage
 
         if token_usage_input is not None:
-            _report_status[slug]["token_usage_input"] = token_usage_input
+            _report_status[key]["token_usage_input"] = token_usage_input
 
         if token_usage_output is not None:
-            _report_status[slug]["token_usage_output"] = token_usage_output
+            _report_status[key]["token_usage_output"] = token_usage_output
 
         if provider is not None:
-            _report_status[slug]["provider"] = provider
+            _report_status[key]["provider"] = provider
             logger.info(f"Updated provider for {slug}: {provider}")
 
         if model is not None:
-            _report_status[slug]["model"] = model
+            _report_status[key]["model"] = model
             logger.info(f"Updated model for {slug}: {model}")
 
         if (
@@ -246,7 +481,7 @@ def update_token_usage(
             and model is not None
         ):
             estimated_cost = LLMPricing.calculate_cost(provider, model, token_usage_input, token_usage_output)
-            _report_status[slug]["estimated_cost"] = estimated_cost
+            _report_status[key]["estimated_cost"] = estimated_cost
             logger.info(f"Updated estimated cost for {slug}: {LLMPricing.format_cost(estimated_cost)}")
 
         logger.info(
@@ -270,21 +505,22 @@ def update_report_config(slug: str, updated_config: ReportConfigUpdate) -> dict:
         ValueError: 指定されたスラッグのレポートが存在しない場合
     """
     with _lock:
-        if slug not in _report_status:
+        key = _stored_key(slug)
+        if key is None:
             raise ValueError(f"slug {slug} not found in report status")
 
         # タイトルの更新（指定された場合のみ）
         if updated_config.question is not None:
-            _report_status[slug]["title"] = updated_config.question
+            _report_status[key]["title"] = updated_config.question
 
         # 説明の更新（指定された場合のみ）
         if updated_config.intro is not None:
-            _report_status[slug]["description"] = updated_config.intro
+            _report_status[key]["description"] = updated_config.intro
 
         save_status()
-
-    invalidate_report_cache(slug)
-    return _report_status[slug]
+        updated_report = dict(_report_status[key])
+    _sync_status_and_invalidate(slug)
+    return updated_report
 
 
 def add_analysis_data(report: Report) -> Report:

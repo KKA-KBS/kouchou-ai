@@ -1,4 +1,7 @@
+import { ADMIN_API_KEY_MISSING_MESSAGE } from "@/app/utils/api";
 import { NextResponse } from "next/server";
+
+import { adminApiHeaders } from "@/app/utils/adminHeaders";
 
 const getAdminBaseUrl = () => {
   return process.env.API_BASEPATH || process.env.NEXT_PUBLIC_API_BASEPATH || "";
@@ -7,7 +10,7 @@ const getAdminBaseUrl = () => {
 export async function GET(_: Request, context: { params: Promise<{ slug: string }> }) {
   const adminApiKey = process.env.ADMIN_API_KEY;
   if (!adminApiKey) {
-    return NextResponse.json({ detail: "ADMIN_API_KEY is not set" }, { status: 500 });
+    return NextResponse.json({ detail: ADMIN_API_KEY_MISSING_MESSAGE }, { status: 500 });
   }
 
   const baseUrl = getAdminBaseUrl();
@@ -18,10 +21,9 @@ export async function GET(_: Request, context: { params: Promise<{ slug: string 
   const { slug } = await context.params;
   const encodedSlug = encodeURIComponent(slug);
   try {
+    // 利用者とテナントを渡す。渡さないと API はこのレポートが今のテナントのものか確かめられない。
     const response = await fetch(`${baseUrl}/admin/reports/${encodedSlug}/config`, {
-      headers: {
-        "x-api-key": adminApiKey,
-      },
+      headers: await adminApiHeaders(),
     });
 
     const data = await response.json().catch(() => ({}));

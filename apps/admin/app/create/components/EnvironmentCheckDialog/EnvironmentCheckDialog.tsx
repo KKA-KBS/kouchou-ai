@@ -1,5 +1,6 @@
 "use client";
 
+import { providerLabel } from "@/app/utils/llmProviders";
 import { createUUID } from "@/app/utils/uuid";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,6 +17,7 @@ import { Box, DialogActionTrigger, DialogFooter, Image, Text } from "@chakra-ui/
 import { SquareArrowOutUpRight } from "lucide-react";
 import { startTransition, useActionState, useState } from "react";
 import type { Provider } from "../../hooks/useAISettings";
+import { ApiBillingGuideLink } from "./ApiBillingGuideLink";
 import { ErrorIcon } from "./ErrorIcon";
 import { GradientCheckIcon } from "./GradientCheckIcon";
 import { azureErrorMessage } from "./azureErrorMessage";
@@ -60,7 +62,7 @@ function Dialog({ provider, userApiKey, model, localLLMAddress }: EnvironmentChe
           >
             <Text textStyle="body/md">表示中の設定でチャット接続を確認します。</Text>
             <Text mt="2" fontSize="sm" overflowWrap="anywhere">
-              {provider} / {provider === "azure" ? "サーバー設定済みデプロイ" : model || "検証用モデル"}
+              {providerLabel(provider)} / {provider === "azure" ? "サーバー設定済みデプロイ" : model || "検証用モデル"}
               {provider === "local" && ` / ${localLLMAddress || "接続先未設定"}`}
             </Text>
             <Image src="/images/check-api-img.svg" alt="" mt="6" />
@@ -143,6 +145,12 @@ function Dialog({ provider, userApiKey, model, localLLMAddress }: EnvironmentChe
                 (provider === "azure"
                   ? azureErrorMessage
                   : "不明なエラーが発生しました。APIの設定や接続を再確認してください。")}
+              <ApiBillingGuideLink errorType={state.result?.error_type} />
+              {state.result?.error_detail && (
+                <Text mt="2" color="font.secondary" overflowWrap="anywhere">
+                  エラー詳細：{state.result.error_detail}
+                </Text>
+              )}
             </Box>
           </DialogBody>
           <DialogCloseTrigger />

@@ -25,19 +25,21 @@
     "filename": "hierarchical_clusters.csv",
     "extra_files": ["hierarchical_merge_labels.csv"],
     "dependencies": {
-      "params": ["group_count", "discovery_sample_size", "assignment_batch_size", "discovery_prompt", "assignment_prompt", "predefined_groups", "other_group_label"],
+      "params": ["group_count", "discovery_sample_size", "assignment_batch_size", "use_all_arguments", "discovery_prompt", "assignment_prompt", "predefined_groups", "other_group_label", "random_seed"],
       "global_params": ["question"],
       "steps": ["extraction", "embedding"]
     },
     "options": {
       "group_count": null,
-      "discovery_sample_size": 80,
+      "random_seed": null,
+      "discovery_sample_size": 200,
       "assignment_batch_size": 25,
+      "use_all_arguments": false,
       "discovery_prompt": "",
       "assignment_prompt": "",
       "predefined_groups": null,
       "other_group_label": "その他",
-      "model": "gpt-4o-mini"
+      "workers": 1
     },
     "use_llm": true
   },
@@ -51,9 +53,10 @@
   {
     "step": "hierarchical_aggregation",
     "filename": "hierarchical_result.json",
+    "extra_files": ["public_result.json"],
     "dependencies": {
       "params": ["sampling_num", "hidden_properties"],
-      "global_params": ["input", "question", "intro", "is_pubcom", "enable_source_link"],
+      "global_params": ["input", "question", "intro", "is_pubcom", "enable_source_link", "enable_original_comments"],
       "steps": ["extraction", "llm_grouping", "hierarchical_overview"]
     },
     "options": {
@@ -63,8 +66,11 @@
   },
   {
     "step": "hierarchical_visualization",
-    "filename": "report",
-    "dependencies": { "params": ["replacements"], "steps": ["hierarchical_aggregation"] },
-    "options": { "replacements": [] }
+    "filename": "report.html",
+    "dependencies": {
+      "params": ["replacements", "report_url_pattern", "report_html_title"],
+      "steps": ["hierarchical_aggregation"]
+    },
+    "options": { "replacements": [], "report_url_pattern": null, "report_html_title": null }
   }
 ]
