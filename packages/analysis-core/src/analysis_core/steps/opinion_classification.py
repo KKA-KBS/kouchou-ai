@@ -7,9 +7,9 @@ for example, policy proposals without any viewer change. Nothing is removed from
 the analysis; the labels only add information.
 """
 
-import concurrent.futures
 import json
 import os
+from collections.abc import Callable
 from typing import Any
 
 import polars as pl
@@ -18,13 +18,16 @@ from pydantic import BaseModel, create_model
 from analysis_core.core import update_progress
 from analysis_core.services.llm import request_to_chat_ai
 from analysis_core.services.timeouts import DEFAULT_REQUEST_TIMEOUT_SECONDS, resolve_timeout
-from analysis_core.steps._labelling import record_usage
+from analysis_core.steps._per_opinion import PerOpinionBatchError, run_per_opinion
 from analysis_core.steps.opinion_labels import (
-    DEFAULT_LABEL_IDS,
     InvalidClassificationResponse,
+    OpinionLabel,
     compute_label_ratios,
     format_label_value,
+    label_definitions_for_summary,
     parse_classification_response,
+    resolve_classification_prompt,
+    resolve_label_spec,
 )
 
 CLASSIFICATIONS_FILENAME = "opinion_classifications.csv"
@@ -35,14 +38,10 @@ SUMMARY_NOTE = (
 )
 
 
-class ClassificationBatchError(RuntimeError):
+class ClassificationBatchError(PerOpinionBatchError):
     """Some opinions could not be classified; partial results are not written."""
 
-    def __init__(self, failures: dict[str, str]):
-        self.failures = failures
-        super().__init__(
-            f"意見分類に失敗した意見が{len(failures)}件あります。分析を中断しました。 (arg-id / error: {failures})"
-        )
+    task_name = "意見分類"
 
 
 def build_response_model(label_ids: tuple[str, ...] | list[str]) -> type[BaseModel]:
@@ -92,44 +91,32 @@ def classify_batch(
     config: dict | None = None,
     timeout_seconds: int = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     user_api_key: str | None = None,
+    on_progress: Callable[[int], None] | None = None,
 ) -> list[dict[str, bool]]:
-    """Classify a batch concurrently. Any failure aborts the batch with the failed arg-ids."""
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [
-            executor.submit(
-                classify_argument,
-                text,
-                prompt,
-                label_ids,
-                model,
-                provider,
-                local_llm_address,
-                timeout_seconds,
-                user_api_key,
-            )
-            for text in texts
-        ]
-        # 1 リクエストの上限は SDK に渡す timeout_seconds が担う。バッチ側で同じ値の
-        # 待機上限を重ねると、遅れて成功した応答まで TimeoutError として捨ててしまう。
-        concurrent.futures.wait(futures)
+    """Classify opinions with a pool of ``workers`` threads. Any failure aborts with the failed arg-ids.
 
-        results: list[dict[str, bool]] = [{} for _ in texts]
-        failures: dict[str, str] = {}
-        for arg_id, future in zip(arg_ids, futures, strict=True):
-            try:
-                labels, token_input, token_output, token_total = future.result()
-            except InvalidClassificationResponse:
-                failures[arg_id] = "invalid_response"
-                continue
-            except Exception as exc:
-                failures[arg_id] = type(exc).__name__
-                continue
-            record_usage(config, token_input, token_output, token_total)
-            results[arg_ids.index(arg_id)] = labels
+    空いた worker にはすぐ次の意見を渡し、結果は入力順に返す。失敗を検知したら新しい要求は
+    出さず、実行中の要求の完了を待ってから ClassificationBatchError を送出する。
+    進捗（on_progress）は workers 件の完了ごとにまとめて呼ぶ。
+    """
 
-    if failures:
-        raise ClassificationBatchError(failures)
-    return results
+    def run(text: str):
+        return classify_argument(
+            text, prompt, label_ids, model, provider, local_llm_address, timeout_seconds, user_api_key
+        )
+
+    return run_per_opinion(
+        arg_ids,
+        texts,
+        run,
+        workers,
+        config=config,
+        user_api_key=user_api_key,
+        invalid_response_type=InvalidClassificationResponse,
+        error_type=ClassificationBatchError,
+        task_name="意見分類",
+        on_progress=on_progress,
+    )
 
 
 def write_classifications(path: str, arg_ids: list[str], rows: list[dict[str, bool]], label_ids) -> pl.DataFrame:
@@ -142,9 +129,20 @@ def write_classifications(path: str, arg_ids: list[str], rows: list[dict[str, bo
     return frame
 
 
-def build_summary(rows: list[dict[str, bool]], label_ids, *, provider: str, model: str) -> dict[str, Any]:
+def build_summary(
+    rows: list[dict[str, bool]],
+    label_ids,
+    *,
+    provider: str,
+    model: str,
+    definitions: tuple[OpinionLabel | None, ...] = (),
+) -> dict[str, Any]:
     summary = compute_label_ratios(rows, label_ids)
     summary.update({"provider": provider, "model": model, "label_ids": list(label_ids), "note": SUMMARY_NOTE})
+    # 比率は定義に対してだけ意味を持つので、分かっている定義を並べて残す（利用者が書いたプロンプトの中の定義は除く）
+    known = label_definitions_for_summary(definitions)
+    if known:
+        summary["label_definitions"] = known
     return summary
 
 
@@ -154,15 +152,17 @@ def opinion_classification(config: dict) -> None:
     Config should contain:
         - output_dir / _output_base_dir: where ``args.csv`` lives
         - provider, local_llm_address, user_api_key (optional)
-        - opinion_classification: model, prompt, workers, timeout_seconds, labels (optional list of IDs)
+        - opinion_classification: model, prompt, workers, timeout_seconds, labels (optional list of label IDs
+          and/or label definitions; see ``resolve_label_spec``)
     """
     dataset = config["output_dir"]
     output_base_dir = config.get("_output_base_dir", "outputs")
     step_config = config["opinion_classification"]
     model = step_config["model"]
-    prompt = step_config["prompt"]
     workers = int(step_config.get("workers") or 1)
-    label_ids = tuple(step_config.get("labels") or DEFAULT_LABEL_IDS)
+    # LLM を呼ぶ前に、ラベルの指定とプロンプトを確定させる（誤りはここで止める）
+    label_ids, definitions = resolve_label_spec(step_config.get("labels"))
+    prompt = resolve_classification_prompt(step_config.get("prompt"), label_ids, definitions)
     timeout_seconds = resolve_timeout(step_config.get("timeout_seconds"))
     user_api_key = config.get("user_api_key") or os.getenv("USER_API_KEY")
 
@@ -181,28 +181,23 @@ def opinion_classification(config: dict) -> None:
     texts = [str(value) for value in arguments["argument"].to_list()]
     update_progress(config, total=len(arg_ids))
 
-    rows: list[dict[str, bool]] = []
-    for start in range(0, len(arg_ids), workers):
-        batch_ids = arg_ids[start : start + workers]
-        batch_texts = texts[start : start + workers]
-        rows.extend(
-            classify_batch(
-                batch_ids,
-                batch_texts,
-                prompt,
-                label_ids,
-                model,
-                workers,
-                provider,
-                config.get("local_llm_address"),
-                config,
-                timeout_seconds,
-                user_api_key,
-            )
-        )
-        update_progress(config, incr=len(batch_ids))
+    # 全件を 1 つのプール（workers 本）で回す（バッチの最も遅い 1 件を待たない）
+    rows = classify_batch(
+        arg_ids,
+        texts,
+        prompt,
+        label_ids,
+        model,
+        workers,
+        provider,
+        config.get("local_llm_address"),
+        config,
+        timeout_seconds,
+        user_api_key,
+        on_progress=lambda count: update_progress(config, incr=count),
+    )
 
     write_classifications(f"{output_base_dir}/{dataset}/{CLASSIFICATIONS_FILENAME}", arg_ids, rows, label_ids)
-    summary = build_summary(rows, label_ids, provider=provider, model=model)
+    summary = build_summary(rows, label_ids, provider=provider, model=model, definitions=definitions)
     with open(f"{output_base_dir}/{dataset}/{SUMMARY_FILENAME}", "w", encoding="utf-8") as file:
         json.dump(summary, file, ensure_ascii=False, indent=2)

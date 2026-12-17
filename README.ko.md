@@ -21,11 +21,11 @@
 - 일반 사용자:
 - 안정판 릴리스를 다운로드 ([Windows](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/windows-setup)/[Mac](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/mac-setup)/[Linux](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/linux-setup) 각 가이드 참조)
   - Docker (각 가이드에 따라 설치)
-  - OpenAI API 키
+  - OpenAI API 키 (ChatGPT Plus와 별도로 API 결제 설정이 필요합니다. [API 결제와 429 오류 (일본어)](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/api-billing-and-rate-limits) 참조)
 - 개발자:
   - docker
   - git
-  - OpenAI API 키
+  - OpenAI API 키 (ChatGPT Plus와 별도로 API 결제 설정이 필요합니다. [API 결제와 429 오류 (일본어)](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/api-billing-and-rate-limits) 참조)
 ## 설정 및 실행
 
 ### 전제
@@ -39,13 +39,13 @@
 
 리포트를 만들 때 의견 그룹 수(클러스터 수)의 기준은 다음과 같습니다:
 
-- 코멘트 수의 세제곱근(∛n)을 기준으로 설정하기를 권장합니다
+- 코멘트 수의 세제곱근(∛n)을 반올림한 값을 1층, 그 제곱을 2층의 기준으로 설정하기를 권장합니다. 단, 권장값 계산에서 1층은 2~10 범위로 제한됩니다(CLI에서는 2층도 의견 수를 넘지 않도록 제한됩니다)
 - 예:
-  - 코멘트 1000건: 10→100 (1층 → 2층)
-  - 코멘트 8000건: 20→400
-  - 코멘트 125건: 5→25
-  - 코멘트 400건: 7→50
-- 기본 설정은 위 기준에 따라 정해지지만, 코멘트 수에 맞게 조정하면 더 좋은 분석 결과를 얻을 수 있습니다
+  - 코멘트 125건: 5→25 (1층 → 2층)
+  - 코멘트 400건: 7→49
+  - 코멘트 1000건: 10→100
+  - 코멘트 8000건: 10→100 (∛8000 = 20이지만, 1층은 최대 10으로 제한됩니다)
+- 관리 화면에서 CSV 파일이나 입력 플러그인으로 데이터를 불러오면 위 계산으로 구한 값이 초기값으로 들어갑니다. CLI에서 `hierarchical_clustering.cluster_nums`를 생략하면 추출된 의견 수를 바탕으로 같은 계산으로 정해집니다. 코멘트 수와 목적에 맞게 조정하면 더 좋은 분석 결과를 얻을 수 있습니다
 
 ### 절차
 
@@ -77,10 +77,11 @@ GPU가 탑재된 머신에서 로컬 LLM을 사용하려면 다음 절차를 따
    ```
 3. Ollama 서비스가 실행되면, 호스트에서는 `.env`의 `OLLAMA_HOST_PORT`로 지정한 포트(기본값 11434)로 사용할 수 있습니다. 앱에서 접속하는 주소는 계속 `ollama:11434`입니다
    - 호스트에서 이미 다른 Ollama 등이 11434번 포트를 사용하고 있으면 `failed to bind host port ... address already in use`로 실행되지 않습니다. 이 경우 `.env`의 `OLLAMA_HOST_PORT`를 비어 있는 번호(예: `11435`)로 바꿔 주세요. 앱은 컨테이너 간 통신(`ollama:11434`)으로 접속하므로 `NEXT_PUBLIC_LOCAL_LLM_ADDRESS`는 바꿀 필요가 없습니다
-4. 기본적으로 `hf.co/elyza/Llama-3-ELYZA-JP-8B-GGUF` 모델이 자동으로 다운로드됩니다
+4. 기본적으로 `gemma4:e4b` 모델이 자동으로 다운로드됩니다
+   - gemma4는 사고(thinking)형 모델입니다. `.env`에 `LOCAL_LLM_REASONING_EFFORT=none`을 설정하면 사고를 끄고, 요청 1건당 시간이 약 3분의 1로 줄어듭니다
 5. 다운로드가 끝난 모델은 리포트를 생성할 때 선택하여 사용할 수 있습니다
 
-**사전 요구 사항**:
+**사전 요구 사항** (NVIDIA GPU로 실행하는 경우. GPU가 없는 PC는 아래 '주의'를 참고):
 
 - **Linux** / **Windows**:
 
@@ -89,14 +90,15 @@ GPU가 탑재된 머신에서 로컬 LLM을 사용하려면 다음 절차를 따
   - NVIDIA Container Toolkit에 해당하는 것이 설치되어 있을 것
     - Linux에서는 nvidia-docker2 / NVIDIA Container Toolkit
     - Windows에서는 Docker Desktop의 GPU 지원 설정
-  - 기본 모델 데이터의 다운로드와 설치에 약 5GB 이상의 여유 디스크 공간이 필요
+  - 기본 모델 데이터의 다운로드와 설치에 약 7GB 이상의 여유 디스크 공간이 필요
 
 - **macOS**:
   - Apple Silicon (M1/M2/M3)과 대부분의 Intel Mac에서는 NVIDIA GPU를 기본적으로 사용할 수 없습니다
 
 **주의**:
 
-- 로컬 LLM을 사용하려면 충분한 GPU 메모리가 필요합니다 (8GB 이상 권장)
+- GPU로 실행하는 경우 충분한 GPU 메모리가 필요합니다 (8GB 이상 권장)
+- GPU가 없는 PC에서도 `docker compose -f compose.yaml -f compose.cpu.yaml --profile ollama up -d`로 CPU만으로 실행할 수 있습니다. 의견 400건에 약 1시간 45분이 걸리며, 메모리는 16GB 이상을 권장합니다. 자세한 내용은 [로컬 LLM을 실행할 PC의 기준](docs/self-hosting/local-llm-pc-requirements.md)(일본어)을 참고하세요
 - 처음 실행할 때는 모델 다운로드에 시간이 걸릴 수 있습니다
 
 ### Google Analytics 설정

@@ -1,7 +1,7 @@
 "use server";
 
-import { getApiBaseUrl } from "@/app/utils/api";
 import { adminApiHeaders } from "@/app/utils/adminHeaders";
+import { getApiBaseUrl } from "@/app/utils/api";
 
 export async function fetchModelCatalog(provider: string, address?: string) {
   const params = new URLSearchParams({ provider });

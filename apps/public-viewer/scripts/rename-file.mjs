@@ -11,8 +11,8 @@ const forceStatic = 'export const dynamic = "force-static";';
 let ignoreFiles = [];
 
 if (process.env.NEXT_PUBLIC_OUTPUT_MODE === "export") {
-  // static build 時にビルド対象から除外するファイル
-  ignoreFiles = ["app/[slug]/opengraph-image.tsx", "app/[slug]/opengraph-image.png"];
+  // static build 時はOGPのルート定義ファイルだけを除外する（ディレクトリはcopyFileで退避できない）
+  ignoreFiles = ["app/[slug]/opengraph-image.tsx", "app/[slug]/opengraph-image.png/route.ts"];
 } else {
   // 通常のビルド時にビルド対象から除外するファイル
   ignoreFiles = ["app/[slug]/opengraph-image.png/route.ts"];
@@ -44,7 +44,14 @@ async function setPageDynamic(next) {
   const to = next === "force-static" ? forceStatic : forceDynamic;
   for (const file of dynamicPages) {
     const filePath = resolve(file);
-    const text = await readFile(filePath, "utf8");
+    let text;
+    try {
+      text = await readFile(filePath, "utf8");
+    } catch (error) {
+      // 無いページは切り替えない（テストの一時ディレクトリなど）
+      if (error.code === "ENOENT") continue;
+      throw error;
+    }
     if (!text.includes(from)) continue;
     await writeFile(filePath, text.replace(from, to));
   }

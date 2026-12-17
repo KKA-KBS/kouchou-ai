@@ -17,7 +17,8 @@ const payload = {
 function targets() {
   return {
     fill: jest.fn(),
-    setCsv: jest.fn().mockResolvedValue(undefined),
+    setCsv: jest.fn(),
+    setRecommended: jest.fn(),
     setCsvColumns: jest.fn(),
     setSelectedCommentColumn: jest.fn(),
     setSelectedAttributeColumns: jest.fn(),
@@ -69,6 +70,7 @@ describe("usePlatformHandoff", () => {
     expect(t.setCsvColumns).toHaveBeenCalledWith(["comment", "年代"]);
     expect(t.setSelectedCommentColumn).toHaveBeenCalledWith("comment");
     expect(t.setSelectedAttributeColumns).toHaveBeenCalledWith(["年代"]);
+    expect(t.setRecommended).toHaveBeenCalledWith(1);
     expect(result.current.count).toBe(1);
     expect(opener.postMessage).toHaveBeenCalledWith({ type: "kouchou-create-received" }, PLATFORM);
   });

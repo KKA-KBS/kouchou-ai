@@ -62,7 +62,8 @@ def hierarchical_merge_labelling(config: dict) -> None:
     # ボトムクラスタのラベル・説明とクラスタid付きの各argumentを入力し、各階層のクラスタラベル・説明を生成し、argumentに付けたdfを作成
     merge_result_df = merge_labelling(
         clusters_df=clusters_df,
-        cluster_id_columns=sorted(cluster_id_columns, reverse=True),
+        # 列名の文字列順では level-10 が level-2 の前に来るので、level を数値で並べる
+        cluster_id_columns=sorted(cluster_id_columns, key=_level_of_id_column, reverse=True),
         config=config,
     )
     # 上記のdfから各クラスタのlevel, id, label, description, valueを取得してdfを作成
@@ -112,7 +113,30 @@ def _build_parent_child_mapping(df: pl.DataFrame, cluster_id_columns: list[str])
                         "parent": current_id,
                     }
                 )
+    _check_single_parent(results)
     return pl.DataFrame(results)
+
+
+def _check_single_parent(results: list[dict]) -> None:
+    """各クラスタの親が 1 つだけであること（階層クラスタが入れ子であること）を確かめる。
+
+    下の層のクラスタが上の層の複数のクラスタにまたがると、(level, id) での join で同じクラスタが
+    親違いで重複して出て、子の件数が親の件数を超える壊れた木になる。hierarchical_clustering は
+    構成上入れ子になるので、ここに来るのは入力の不整合。壊れた結果を書く代わりに止める。
+    """
+    parents: dict[tuple[int, str], list[str]] = {}
+    for row in results:
+        parents.setdefault((row["level"], row["id"]), []).append(row["parent"])
+    not_nested = {key: value for key, value in parents.items() if len(value) > 1}
+    if not_nested:
+        examples = "; ".join(
+            f"level {level} cluster '{cluster_id}' is under {sorted(map(str, value))}"
+            for (level, cluster_id), value in list(not_nested.items())[:3]
+        )
+        raise ValueError(
+            f"Hierarchical clusters are not nested: {len(not_nested)} cluster(s) belong to more than one "
+            f"upper-level cluster ({examples})"
+        )
 
 
 def _filter_id_columns(columns: list[str]) -> list[str]:
@@ -125,6 +149,11 @@ def _filter_id_columns(columns: list[str]) -> list[str]:
         クラスタIDのカラム名のリスト
     """
     return [col for col in columns if col.startswith("cluster-level-") and col.endswith("-id")]
+
+
+def _level_of_id_column(column: str) -> int:
+    """cluster-level-{n}-id の n を数値で返す"""
+    return int(column.replace("cluster-level-", "").replace("-id", ""))
 
 
 def melt_cluster_data(df: pl.DataFrame) -> pl.DataFrame:
@@ -140,7 +169,7 @@ def melt_cluster_data(df: pl.DataFrame) -> pl.DataFrame:
         行形式に変換されたDataFrame
     """
     id_columns: list[str] = _filter_id_columns(df.columns)
-    levels: set[int] = {int(col.replace("cluster-level-", "").replace("-id", "")) for col in id_columns}
+    levels: set[int] = {_level_of_id_column(col) for col in id_columns}
     all_rows: list[dict] = []
 
     # levelごとに各クラスタの出現件数を集計・縦持ちにする
@@ -196,6 +225,8 @@ def merge_labelling(clusters_df: pl.DataFrame, cluster_id_columns: list[str], co
             current_cluster_ids,
             config["hierarchical_merge_labelling"]["workers"],
             f"hierarchical_merge_labelling ({current_columns.id})",
+            secrets=(config.get("user_api_key"),),
+            config=config,
         )
 
         current_result_df = pl.DataFrame(responses)
@@ -204,8 +235,9 @@ def merge_labelling(clusters_df: pl.DataFrame, cluster_id_columns: list[str], co
 
 
 class LabellingFromat(BaseModel):
-    """ラベリング結果のフォーマットを定義する"""
-
+    # docstring を書かない。pydantic はクラスの docstring を JSON スキーマの description に入れ、
+    # gpt-4o（2024-11-20）は temperature=0 の構造化出力でこの description があると、ラベルに
+    # 制御文字（\u001c など）を出力の上限まで繰り返すことがある（同じ入力で 12 回中 8 回、無ければ 0 回）。
     label: str = Field(..., description="クラスタのラベル名")
     description: str = Field(..., description="クラスタの説明文")
 

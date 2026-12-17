@@ -11,9 +11,9 @@
 | --- | --- |
 | Docker Desktopを導入・起動できる | 下の前提条件を確認して、このガイドを進める |
 | 組織のPCでインストール権限・WSL2・利用条件が不明 | 所属組織のIT管理者に確認する。権限を回避して進めない |
-| Docker DesktopやWSL2を利用できない | 利用可能な別環境や技術者による導入を検討する。ブラウザで動く [serverless版](https://github.com/tokoroten/kouchou-ai-serverless) も比較できる |
+| Docker DesktopやWSL2を利用できない | 利用可能な別環境や技術者による導入を検討する。[ブラウザで動くserverless版](https://digitaldemocracy2030.github.io/kouchou-ai-serverless/) も試せる |
 
-serverless版は別プロジェクトです。本体と同一の機能・設定・運用を保証するものではないため、必要なモデルやデータの扱いはリンク先の説明を確認してください。このガイドはWSL内の手動構築やWindows単一実行ファイルの導入手順を扱いません。
+serverless版は別プロジェクトです。本体と同一の機能・設定・運用を保証するものではないため、必要なモデルやデータの扱いは [ブラウザ版の説明](https://github.com/digitaldemocracy2030/kouchou-ai-serverless) を確認してください。このガイドはWSL内の手動構築やWindows単一実行ファイルの導入手順を扱いません。
 
 ## 実行前の確認
 
@@ -43,8 +43,9 @@ APIキーの取得先: [OpenAI](https://platform.openai.com/api-keys) / [Gemini]
 
 1. [OpenAI API](https://platform.openai.com/api-keys)にアクセスし、OpenAI APIキーを取得します（OpenAIモデルを使用する場合）。
 2. [Google AI Studio](https://ai.google.dev/gemini-api/docs/api-key)にアクセスし、Gemini APIキーを取得します（Geminiモデルを使用する場合）。
-3. APIキーをコピーして、メモ帳などに一時的に保存しておくと便利です。
-4. **重要**: APIキーは正確にコピーしてください。入力ミスがあると、後の処理でエラーが発生します。
+3. 各サービスの利用には課金が発生する場合があります。OpenAI API は従量課金で、ChatGPT Plus とは別の契約で、事前に OpenAI Platform で支払い方法を登録し、残高（クレジット）を用意しておく必要があります（新しく始めるアカウントは前払い方式で、クレジットの購入が必要です）。課金の仕組みと、残高不足・レート制限（429 エラー）の見分け方は[APIの課金と429エラー](api-billing-and-rate-limits.md)を参照してください。
+4. APIキーをコピーして、メモ帳などに一時的に保存しておくと便利です。
+5. **重要**: APIキーは正確にコピーしてください。入力ミスがあると、後の処理でエラーが発生します。
 
 ### 4. セットアップの実行
 
@@ -98,7 +99,7 @@ OpenAI APIキーやGemini APIキーを再設定したい場合は、再度 `setu
 | Dockerコマンドが見つからない | インストール完了 → Windows再起動 → Docker Desktop起動を確認する |
 | ビルドや分析がメモリ不足で止まる | Docker Desktopのリソース設定と空きメモリを確認する。入力件数を減らして再試行する |
 | APIキーを貼り付けられない | 右クリックで貼り付けを試す。前後の空白・改行が入っていないか確認する |
-| 画面は開くが接続確認が失敗する | provider・モデル・キー・利用可能な残高や権限を確認する。キーを変更した場合は再セットアップする |
+| 画面は開くが接続確認が失敗する | provider・モデル・キー・利用可能な残高や権限を確認する。残高不足・レート制限（429）の見分け方は[APIの課金と429エラー](api-billing-and-rate-limits.md)を参照。キーを変更した場合は再セットアップする |
 | 画面が開かない | Docker Desktop起動 → コンテナの状態 → エラー表示を確認する |
 
 !!! note "Windows 実機での検証を行う開発者・AI エージェント向け"

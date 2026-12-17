@@ -115,7 +115,8 @@ export type Argument = {
   /** 意見の内容 */
   argument: string;
   /** 関連するコメントのID */
-  comment_id: number;
+  comment_id: string | number; // 公開時は文字列。旧入力では数値のことがある
+  comment_ids?: string[];
   /** X座標（埋め込み後の位置情報） */
   x: number;
   /** Y座標（埋め込み後の位置情報） */
@@ -179,9 +180,34 @@ export type ClusterUpdate = {
 };
 
 /**
- * コメント情報
+ * 元コメント本文（comment_id → 本文）。config.enable_original_comments が true のレポートだけ値を持ち、既定では空
  */
 export type Comments = Record<string, { comment: string }>;
+
+/**
+ * レポート本文の翻訳（1言語分）。analysis-core の translate CLI が生成する。
+ * 各フィールドは省略可能で、無い文言は元の言語で表示する。
+ */
+export type ReportTranslation = {
+  /** クラスタID → ラベル・説明の訳 */
+  clusters?: Record<string, { label?: string; takeaway?: string }>;
+  /** 概要の訳 */
+  overview?: string;
+  /** 問いの訳 */
+  question?: string;
+  /** イントロの訳 */
+  intro?: string;
+  /** 意見ID → 訳（費用が大きいので既定では生成しない） */
+  arguments?: Record<string, string>;
+  /** 生成に使ったモデル等（表示には使わない） */
+  meta?: Record<string, unknown>;
+};
+
+/**
+ * 翻訳情報。キーは言語コード（"en", "ko" など）。
+ * 値は ReportTranslation か、Talk to the City 由来の旧形式（元の文字列 → 訳文）。
+ */
+export type ReportTranslations = Record<string, ReportTranslation | Record<string, string>>;
 
 /**
  * 分析結果
@@ -195,8 +221,8 @@ export type Result = {
   comments: Comments;
   /** プロパティマッピング情報 */
   propertyMap: Record<string, unknown>;
-  /** 翻訳情報 */
-  translations: Record<string, unknown>;
+  /** 翻訳情報（言語コードごと。無い・空なら元の言語だけ表示する） */
+  translations?: ReportTranslations;
   /** 解析概要 */
   overview: string;
   /** 設定情報 */
@@ -237,6 +263,8 @@ export type Config = {
   is_embedded_at_local?: boolean;
   /** ソースリンク機能を有効にするかどうか */
   enable_source_link?: boolean;
+  /** 元コメント本文を公開レポートに含めるかどうか（true のとき comments に本文が入る） */
+  enable_original_comments?: boolean;
   /** 抽出設定 */
   extraction: ExtractionConfig;
   /** クラスタリング設定 */
@@ -392,12 +420,7 @@ export type JaLocaleType = {
  * 利用可能なチャートタイプ
  * 既知のID + プラグインで追加される任意ID
  */
-export type ChartType =
-  | "scatterAll"
-  | "scatterDensity"
-  | "treemap"
-  | "hierarchyList"
-  | (string & {});
+export type ChartType = "scatterAll" | "scatterDensity" | "treemap" | "hierarchyList" | (string & {});
 
 /**
  * 散布図密度設定のパラメータ

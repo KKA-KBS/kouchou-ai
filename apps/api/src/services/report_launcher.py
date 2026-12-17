@@ -11,16 +11,20 @@ import polars as pl
 
 from src.config import settings
 from src.schemas.admin_report import ReportInput
-from src.services.analysis_config import prune_config_for_mode
+from src.services.analysis_config import (
+    DEFAULT_LLM_GROUPING_DISCOVERY_SAMPLE_SIZE,
+    prune_config_for_mode,
+    resolve_analysis_mode,
+)
 from src.services.llm_provider import apply_server_llm_settings
 from src.services.report_status import (
     add_new_report_to_status,
     processing_report_scopes,
-    set_status,
+    set_status_unless_deleted,
     update_token_usage,
 )
-from src.tenant import reset_tenant, set_tenant
 from src.services.report_sync import ReportSyncService
+from src.tenant import reset_tenant, set_tenant
 from src.utils.logger import setup_logger
 
 logger = setup_logger()
@@ -39,11 +43,11 @@ def _build_config(report_input: ReportInput) -> dict[str, Any]:
         "question": report_input.question,
         "intro": report_input.intro,
         "model": report_input.model,
-        "provider": settings.DEFAULT_LLM_PROVIDER or report_input.provider,
+        "provider": report_input.provider,
         "analysis_mode": report_input.analysis_mode,
         "is_pubcom": report_input.is_pubcom,
-        "is_embedded_at_local": False if settings.EMBEDDING_MODEL else report_input.is_embedded_at_local,
-        "local_llm_address": report_input.local_llm_address or settings.LOCAL_LLM_ADDRESS,
+        "is_embedded_at_local": report_input.is_embedded_at_local,
+        "local_llm_address": report_input.local_llm_address,
         "extraction": {
             "prompt": report_input.prompt.extraction,
             "workers": report_input.workers,
@@ -52,31 +56,29 @@ def _build_config(report_input: ReportInput) -> dict[str, Any]:
         "hierarchical_overview": {"prompt": report_input.prompt.overview},
         # 埋め込みモデルはチャットモデルとは独立に選択できる。未指定なら embedding セクション
         # 自体を省略し、analysis-core の normalize_config 既定 (text-embedding-3-small) に委ねる。
-        **(
-            {"embedding": {"model": report_input.embedding_model or settings.EMBEDDING_MODEL}}
-            if report_input.embedding_model or settings.EMBEDDING_MODEL
-            else {}
-        ),
+        **({"embedding": {"model": report_input.embedding_model}} if report_input.embedding_model else {}),
         "hierarchical_aggregation": {
             "sampling_num": report_input.workers,
         },
         "enable_source_link": report_input.enable_source_link,
+        "enable_original_comments": report_input.enable_original_comments,
     }
 
     if report_input.analysis_mode == "llm_grouping":
         # LLM 直接グルーピングでは hierarchical_clustering と
         # 初期・統合ラベリングを行わず、llm_grouping ステップ
         # (group discovery + batch assignment) に置き換わる。
-        # group discovery / assignment の prompt・パラメータは
-        # analysis-core 側の既定値 (llm_grouping_specs.json) を使用するため、
-        # ここでは明示セクションを付けない。
-        # NOTE: analysis-core は analysis_mode ごとに許可される config キーを
-        # 検証するため、hierarchical 専用セクションを含めてはいけない。
-        pass
+        options = report_input.llm_grouping.model_dump(exclude_none=True) if report_input.llm_grouping else {}
+        config["llm_grouping"] = {
+            "workers": report_input.workers,
+            "discovery_sample_size": DEFAULT_LLM_GROUPING_DISCOVERY_SAMPLE_SIZE,
+            **options,
+        }
     else:
         config["hierarchical_clustering"] = {
             "cluster_nums": report_input.cluster,
         }
+        disable_umap_model_saving(config)
         config["hierarchical_initial_labelling"] = {
             "prompt": report_input.prompt.initial_labelling,
             "sampling_num": 30,
@@ -93,6 +95,28 @@ def _build_config(report_input: ReportInput) -> dict[str, Any]:
     # 分岐で既に正しい section だけを組んでいるが、analysis_mode 非該当セクションが
     # 混入しないことを共通ヘルパで保証する（書き戻し経路と同じ不変条件）。
     return prune_config_for_mode(config)
+
+
+def disable_umap_model_saving(config: dict[str, Any]) -> dict[str, Any]:
+    """umap_model.pkl を保存させない（hierarchical モードの config のみ。in-place）。
+
+    umap_model.pkl は #515 の UMAP 平面の使い回し（CLI 専用）のためのファイルで、
+    Web 経路では読まれない。それでも件数に比例して大きくなり（6 万件で 1GB 超）、
+    完了時にストレージへアップロードされるので、Web 経路では保存しない。
+
+    save_umap_model を持たない config（この設定より前に作ったレポートの config ファイル、
+    hierarchical_clustering が無い・null のもの）にも false を入れる。指定が無いと
+    analysis-core の既定（保存する）になるため。null も analysis-core では保存する扱いなので、
+    未指定と同じく false にする。明示した true / false（手で true にしたもの）は変えない。
+    """
+    if resolve_analysis_mode(config) != "hierarchical":
+        return config
+    clustering = config.get("hierarchical_clustering")
+    if not isinstance(clustering, dict):
+        clustering = config["hierarchical_clustering"] = {}
+    if clustering.get("save_umap_model") is None:
+        clustering["save_umap_model"] = False
+    return config
 
 
 def _build_analysis_core_command(config_path: Path, only: str | None = None) -> list[str]:
@@ -228,6 +252,23 @@ def _ensure_error_status_payload(slug: str, error_override: str | None = None) -
 
 UPLOAD_FAILED_ERROR = "Failed to upload report artifacts to storage"
 
+# SIGKILL（9）で終了したとき。subprocess は -9、シェル経由やコンテナでは 128 + 9 = 137 になる。
+# signal.SIGKILL は Windows に無いので数値で持つ。
+_SIGKILL = 9
+_SIGKILL_RETCODES = (-_SIGKILL, 128 + _SIGKILL)
+SIGKILL_ERROR = (
+    "analysis-core was killed by SIGKILL; this usually means it ran out of memory (OOM kill). "
+    "Increase the memory available to the API container, or reduce the number of comments. "
+    "See error_log_excerpt"
+)
+
+
+def _error_message_for_retcode(retcode: int) -> str | None:
+    """終了コードから分かる失敗の理由を返す。分からなければ None（既定のエラー文を使う）。"""
+    if retcode in _SIGKILL_RETCODES:
+        return SIGKILL_ERROR
+    return None
+
 
 def _sync_report_artifacts_to_storage(slug: str) -> bool:
     """成果物・入力・設定ファイルをストレージに同期し、全て成功したかを返す"""
@@ -254,13 +295,14 @@ def _settle_completed_report(slug: str) -> None:
 
     成果物のアップロードが一部でも失敗した状態で ready にすると、再起動後に結果ファイルの
     無い ready レポートが残るため、全て成功した場合だけ ready にする。
+    実行中に削除されたレポートは deleted のまま保つ（set_status_unless_deleted）。
     """
     if _sync_report_artifacts_to_storage(slug):
-        set_status(slug, "ready")
+        set_status_unless_deleted(slug, "ready")
     else:
         logger.error(f"Failed to sync report artifacts for {slug}; marking report as error")
         _ensure_error_status_payload(slug, error_override=UPLOAD_FAILED_ERROR)
-        set_status(slug, "error")
+        set_status_unless_deleted(slug, "error")
 
 
 def _finalize_completed_report(slug: str) -> None:
@@ -315,7 +357,7 @@ def recover_interrupted_reports() -> None:
             else:
                 logger.warning(f"Recovering interrupted report {slug}: marking as error")
                 _ensure_error_status_payload(slug, error_override=INTERRUPTED_ERROR)
-                set_status(slug, "error")
+                set_status_unless_deleted(slug, "error")
         except Exception as e:
             logger.error(f"Failed to recover interrupted report {slug}: {e}")
         finally:
@@ -373,8 +415,8 @@ def _monitor_process(process: subprocess.Popen, slug: str, log_file: Any | None 
             _finalize_completed_report(slug)
 
         else:
-            _ensure_error_status_payload(slug)
-            set_status(slug, "error")
+            _ensure_error_status_payload(slug, _error_message_for_retcode(retcode))
+            set_status_unless_deleted(slug, "error")
             # 失敗の原因はタスクの中のログにしか無く、タスクを入れ替えると消える。
             # 意見の本文を含みうるので CloudWatch には出さず、テナントのプレフィックスに上げる。
             report_sync_service = ReportSyncService()
@@ -416,7 +458,7 @@ def _start_monitor_thread(process: subprocess.Popen, slug: str, log_file: Any | 
 
 def _set_report_status_if_present(slug: str, status: str) -> None:
     try:
-        set_status(slug, status)
+        set_status_unless_deleted(slug, status)
     except ValueError:
         logger.info(f"Skip status update for {slug}: report status entry not found")
 

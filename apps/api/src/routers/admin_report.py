@@ -10,7 +10,7 @@ except Exception:  # pragma: no cover
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Security
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, ORJSONResponse
+from fastapi.responses import FileResponse, ORJSONResponse, Response
 from fastapi.security.api_key import APIKeyHeader
 
 from src.config import settings
@@ -28,18 +28,19 @@ from src.schemas.cluster import ClusterResponse, ClusterUpdate
 from src.schemas.report import Report, ReportStatus
 from src.schemas.report_config import ReportConfigUpdate
 from src.schemas.visualization_config import ReportDisplayConfig, parse_saved_visualization_config
-from src.services.analysis_config import prune_config_for_mode
+from src.services.analysis_config import preserve_llm_grouping_sample_size, prune_config_for_mode
 from src.services.llm_models import get_models_by_provider
 from src.services.llm_pricing import LLMPricing
 from src.services.llm_provider import BEDROCK_PROVIDER
 from src.services.model_catalog import BEDROCK_CHAT_MODEL
 from src.services.report_duplicate import duplicate_report, slug_exists_anywhere
 from src.services.report_launcher import execute_aggregation, launch_report_generation
+from src.services.report_ponchie import generate_ponchie_png, load_ponchie_prompt
 from src.services.report_status import (
     add_analysis_data,
     invalidate_report_cache,
     load_status_as_reports,
-    set_status,
+    mark_report_deleted,
     update_report_config,
     update_report_visibility_state,
 )
@@ -87,6 +88,23 @@ def validate_path_within_report_dir(path) -> None:
             raise HTTPException(status_code=400, detail="Invalid path")
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid path") from None
+
+
+def _ensure_report_editable(slug: str) -> None:
+    """編集（タイトル・説明、意見グループ名）で再集計を起動してよいレポートかを確かめる
+
+    削除済みのレポートを編集すると、再集計の完了時に status が ready に戻り、削除前の
+    公開状態のまま復活する。生成中のレポートを編集すると、生成より先に終わった再集計が
+    ready にしてしまう。どちらも再集計を起動する前に拒否する。
+    status に無い slug は従来どおり扱う（後段の設定ファイル・CSV の読み込みで判定される）。
+    """
+    report = next((r for r in load_status_as_reports(include_deleted=True) if r.slug == slug), None)
+    if report is None:
+        return
+    if report.status == ReportStatus.DELETED:
+        raise HTTPException(status_code=404, detail=f"Report {slug} not found")
+    if report.status == ReportStatus.PROCESSING:
+        raise HTTPException(status_code=409, detail=f"Report {slug} is still being generated")
 
 
 @router.get("/admin/reports")
@@ -197,6 +215,32 @@ async def download_report_json(slug: str, api_key: str = Depends(verify_admin_ap
     return FileResponse(path=str(json_path), media_type="application/json", filename=f"kouchou_{slug}.json")
 
 
+@router.post("/admin/reports/{slug}/ponchie", dependencies=[Depends(verify_admin_api_key)])
+async def create_report_ponchie(slug: str) -> Response:
+    validate_slug(slug)
+    report = next((report for report in load_status_as_reports() if report.slug == slug), None)
+    if report is None or report.status != ReportStatus.READY:
+        raise HTTPException(status_code=404, detail="完了したレポートが見つかりません。")
+    model = (settings.REPORT_IMAGE_MODEL or "").strip()
+    if not model or not settings.OPENAI_API_KEY:
+        raise HTTPException(status_code=503, detail="画像生成にはサーバの OpenAI キーと画像モデルの設定が必要です。")
+
+    result_path = (settings.REPORT_DIR / slug / "hierarchical_result.json").resolve()
+    if not result_path.is_relative_to(settings.REPORT_DIR.resolve()):
+        raise HTTPException(status_code=404, detail="分析結果が見つかりません。")
+    try:
+        prompt = await run_in_threadpool(load_ponchie_prompt, result_path)
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        raise HTTPException(status_code=422, detail="分析結果から画像用の論点を読み取れませんでした。") from error
+    try:
+        image = await generate_ponchie_png(prompt, settings.OPENAI_API_KEY, model)
+    except (openai.OpenAIError, ValueError) as error:
+        raise HTTPException(
+            status_code=502, detail="ポンチ絵を生成できませんでした。画像生成の設定を確認してください。"
+        ) from error
+    return Response(image, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
 def _read_error_log_excerpt(log_path: Path) -> str | None:
     if not log_path.exists():
         return None
@@ -211,13 +255,70 @@ def _read_error_log_excerpt(log_path: Path) -> str | None:
     return content[-MAX_ERROR_LOG_CHARS:]
 
 
-def _api_key_verification_error_response(message: str, error_type: str) -> dict:
+# 管理画面に返すプロバイダーのエラー詳細の上限（長い応答本文をそのまま返さない）
+MAX_PROVIDER_ERROR_DETAIL_CHARS = 300
+
+
+def _api_key_verification_error_response(message: str, error_type: str, error_detail: str | None = None) -> dict:
     return {
         "success": False,
         "message": message,
-        "error_detail": message,
+        "error_detail": error_detail,
         "error_type": error_type,
     }
+
+
+def _provider_error_detail(exc: BaseException, user_api_key: str | None) -> str | None:
+    """外部 API（プロバイダー）の応答から、管理画面に出せる範囲のエラー情報を取り出す。
+
+    使うのは HTTP ステータス・応答本文のエラーコード・メッセージだけ。SDK が組み立てた例外メッセージや
+    リクエスト先 URL・内部例外のメッセージは使わない（接続先やスタックトレースを返さないため）。
+    秘密情報らしい部分は伏せ字にし、長すぎる本文は切り詰める。取り出せるものがなければ None。
+    """
+    from analysis_core.services.error_summary import redact_secrets
+
+    if isinstance(exc, openai.APIStatusError):
+        status = exc.status_code
+        body = exc.body if isinstance(exc.body, dict) else {}
+        code = body.get("code")
+        message = body.get("message")
+    elif genai_errors is not None and isinstance(exc, genai_errors.APIError):
+        status = exc.code
+        code = exc.status
+        message = exc.message
+    else:
+        return None
+
+    parts = []
+    if isinstance(status, int):
+        parts.append(f"HTTP {status}")
+    if isinstance(code, str | int) and str(code).strip() and str(code) != str(status):
+        parts.append(str(code).strip())
+    detail = " ".join(parts)
+    if isinstance(message, str) and message.strip():
+        message = " ".join(message.split())
+        detail = f"{detail}: {message}" if detail else message
+    if not detail:
+        return None
+    detail = redact_secrets(detail, (user_api_key,))
+    if len(detail) > MAX_PROVIDER_ERROR_DETAIL_CHARS:
+        detail = detail[:MAX_PROVIDER_ERROR_DETAIL_CHARS] + "..."
+    return detail
+
+
+def _planned_steps(plan: object) -> list[str] | None:
+    """status の plan から、今回の実行で走る工程名を順に返す（分析方式ごとに工程が違うため）。
+
+    plan が無い・壊れている古い status では None を返し、管理画面の既定の工程表示に任せる。
+    """
+    if not isinstance(plan, list):
+        return None
+    steps = [
+        item["step"]
+        for item in plan
+        if isinstance(item, dict) and isinstance(item.get("step"), str) and item.get("run", True)
+    ]
+    return steps or None
 
 
 @router.get("/admin/reports/{slug}/status/step-json", dependencies=[Depends(verify_admin_api_key)])
@@ -241,6 +342,7 @@ async def get_current_step(slug: str) -> dict:
         response = {
             "status": status.get("status", "running"),
             "current_step": status.get("current_job", "loading"),
+            "steps": _planned_steps(status.get("plan")),
             "token_usage": status.get("total_token_usage", 0),
             "token_usage_input": status.get("token_usage_input", 0),
             "token_usage_output": status.get("token_usage_output", 0),
@@ -292,7 +394,9 @@ async def get_current_step(slug: str) -> dict:
 async def delete_report(slug: str, api_key: str = Depends(verify_admin_api_key)) -> ORJSONResponse:
     validate_slug(slug)
     try:
-        set_status(slug, ReportStatus.DELETED.value)
+        # ストレージへの同期と public-viewer のキャッシュ破棄（revalidate の HTTP 呼び出し）を
+        # 含むため、イベントループを塞がないよう threadpool で実行する
+        await run_in_threadpool(mark_report_deleted, slug)
         return ORJSONResponse(
             content={"message": f"Report {slug} marked as deleted"},
             headers={
@@ -351,6 +455,7 @@ async def update_report_config_endpoint(
     """
     validate_slug(slug)
     await run_in_threadpool(_prepare_report_files, slug)
+    _ensure_report_editable(slug)
     try:
         # 中間ファイル（config.json）を更新
         config_repo = ConfigRepository(slug)
@@ -392,7 +497,7 @@ async def get_report_config_endpoint(slug: str, api_key: str = Depends(verify_ad
         config_repo = ConfigRepository(slug)
         config = config_repo.read_from_json()
         # analysis_mode 非該当セクション（llm_grouping:null 等）を露出させない
-        return {"config": prune_config_for_mode(config.model_dump())}
+        return {"config": preserve_llm_grouping_sample_size(prune_config_for_mode(config.model_dump()))}
     except ConfigFileNotFound as e:
         slogger.error(f"ConfigFileNotFound: {e}", exc_info=True)
         raise HTTPException(status_code=404, detail=str(e)) from e
@@ -430,6 +535,7 @@ async def update_cluster_label(
     await run_in_threadpool(_prepare_report_files, slug)
     # FIXME: error handlingを共通化するタイミングで、error handlingを切り出す
     # issue: https://github.com/digitaldemocracy2030/kouchou-ai/issues/546
+    _ensure_report_editable(slug)
     repo = ClusterRepository(slug)
     try:
         is_csv_updated = repo.update_csv(updated_cluster)
@@ -503,13 +609,14 @@ async def update_visualization_config(
         # snake_caseで保存（Pydanticのデフォルト）
         with open(visualization_config_path, mode="w", encoding="utf-8") as f:
             json.dump(config.model_dump(), f, ensure_ascii=False, indent=2)
-        # この設定は分析の成果物と一緒に上がらないので、保存のたびにストレージへ上げる。
-        if not await run_in_threadpool(
-            ReportSyncService().sync_report_file_to_storage, slug, visualization_config_path.name
-        ):
-            raise Exception(f"Failed to upload visualization config for {slug}")
-
         await run_in_threadpool(invalidate_report_cache, slug)
+
+        # ストレージへ同期しないと、再起動時の復元で古い可視化設定に戻る
+        synced = await run_in_threadpool(
+            ReportSyncService().sync_report_file_to_storage, slug, "visualization_config.json"
+        )
+        if not synced:
+            raise Exception(f"Failed to sync visualization config to storage for {slug}")
 
         return {
             "success": True,
@@ -572,6 +679,7 @@ async def verify_api_key(
         if not settings.LOCAL_LLM_ADDRESS:
             raise HTTPException(status_code=400, detail="Bedrock provider requires LOCAL_LLM_ADDRESS on the server")
         local_llm_address = settings.LOCAL_LLM_ADDRESS
+    user_api_key = request.headers.get("x-user-api-key")
 
     try:
         test_messages = [
@@ -587,7 +695,6 @@ async def verify_api_key(
             BEDROCK_PROVIDER: BEDROCK_CHAT_MODEL,
         }
         model = model or model_map.get(provider, "gpt-4o-mini")
-        user_api_key = request.headers.get("x-user-api-key")
 
         # request_to_chat_ai は同期 I/O（timeout + リトライ）なので、イベントループを塞がないよう threadpool で実行する
         response = await run_in_threadpool(
@@ -651,16 +758,20 @@ async def verify_api_key(
                 "rate_limit_error",
             )
         slogger.error(f"Unknown error while verifying API key: {e}", exc_info=True)
+        # 原因が分かるよう、プロバイダーの応答（ステータス・コード・メッセージ）だけを詳細として返す
+        error_detail = _provider_error_detail(e, user_api_key)
         if provider == "azure":
             return _api_key_verification_error_response(
                 "Azureの接続を確認できませんでした。AZURE_CHATCOMPLETION_VERSIONにはモデルのバージョンではなく"
                 "APIバージョンを設定してください。ENDPOINT・DEPLOYMENT_NAME・API_KEYも同じAzureリソースの"
                 "設定か確認してください。",
                 "unknown_error",
+                error_detail,
             )
         return _api_key_verification_error_response(
             "エラーが発生しました: APIの設定や接続を確認してください。",
             "unknown_error",
+            error_detail,
         )
 
 

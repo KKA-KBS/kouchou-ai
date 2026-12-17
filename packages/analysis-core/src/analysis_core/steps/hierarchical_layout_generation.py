@@ -10,9 +10,10 @@ from __future__ import annotations
 
 import json
 import math
-import pickle
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from analysis_core.public_result import write_result_files
 
 if TYPE_CHECKING:
     import numpy as np
@@ -56,7 +57,8 @@ def hierarchical_layout_generation(config: dict[str, Any]) -> None:
 
     result["layouts"] = layouts
     result["default_layout_id"] = _resolve_default_layout_id(result, layout_config, enabled)
-    result_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    # 結果を書き換えたので、公開用の public_result.json もそろえて作り直す
+    write_result_files(result_path, result)
 
 
 def _should_enable_semantic_layout(result: dict[str, Any]) -> bool:
@@ -156,12 +158,16 @@ def _build_semantic_island_layout(
 def _load_embeddings(embeddings_path: Path, arg_ids: list[str]) -> np.ndarray:
     import numpy as np
 
-    embeddings_data = pickle.loads(embeddings_path.read_bytes())
+    from analysis_core.steps._embeddings_io import load_embeddings_pickle, stack_embedding_rows
+
+    # PCA・MDS の計算精度を変えないよう float64 のまま展開する（保存形式は float32 でも、
+    # float64 への変換は値を変えない）。
+    embeddings_data = load_embeddings_pickle(embeddings_path)
     if isinstance(embeddings_data, list):
         embedding_by_id = {item["arg-id"]: item["embedding"] for item in embeddings_data}
-        return np.asarray([embedding_by_id[arg_id] for arg_id in arg_ids], dtype=np.float64)
+        return stack_embedding_rows([embedding_by_id[arg_id] for arg_id in arg_ids], dtype=np.float64)
 
-    return np.asarray(embeddings_data["embedding"].values.tolist(), dtype=np.float64)
+    return stack_embedding_rows(embeddings_data["embedding"].values.tolist(), dtype=np.float64)
 
 
 def _classical_mds(distance_matrix: np.ndarray, scale: float = 1.0) -> np.ndarray:

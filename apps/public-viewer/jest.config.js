@@ -5,7 +5,8 @@ const createJestConfig = nextJest({
 });
 
 const customJestConfig = {
-  setupFilesAfterEnv: ["<rootDir>/jest.setup.js"],
+  // jest.fork-skips.js: このフォークで意図して変えた動作を確かめるテストを飛ばす
+  setupFilesAfterEnv: ["<rootDir>/jest.setup.js", "<rootDir>/jest.fork-skips.js"],
   moduleNameMapper: {
     "^@/(.*)$": "<rootDir>/$1",
     // lucide-react は ESM-only の main を公開しており、jest がトランスパイルせず

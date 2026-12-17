@@ -14,20 +14,20 @@ The project is based on [Talk to the City](https://github.com/AIObjectives/talk-
   - Features that are easy to use for non-developers (CSV upload)
   - Dense cluster extraction
   - Analysis for public comments (planned)
-  - Defense against majority attacks (planned)
+  - Handling majority attacks (mass posting of identical content) (under consideration, [#345](https://github.com/digitaldemocracy2030/kouchou-ai/issues/345))
 
 ## Prerequisites
 
 - For general users:
   - Download the stable release (see the guide for [Windows](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/windows-setup) / [Mac](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/mac-setup) / [Linux](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/linux-setup))
   - Docker (install it by following each guide)
-  - An OpenAI API key
+  - An OpenAI API key (API billing is separate from ChatGPT Plus; see [API billing and 429 errors (Japanese)](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/api-billing-and-rate-limits))
 - [Licensing and publishing results (Japanese)](docs/user-guide/license.md): local analysis, generated HTML, and custom plugins
 
 - For developers:
   - docker
   - git
-  - An OpenAI API key
+  - An OpenAI API key (API billing is separate from ChatGPT Plus; see [API billing and 429 errors (Japanese)](https://digitaldemocracy2030.github.io/kouchou-ai/self-hosting/api-billing-and-rate-limits))
 
 ## Setup and launch
 
@@ -42,13 +42,13 @@ The project is based on [Talk to the City](https://github.com/AIObjectives/talk-
 
 Guidelines for the number of opinion groups (clusters) when creating a report:
 
-- We recommend using the cube root of the number of comments (∛n) as a baseline
+- We recommend using the cube root of the number of comments (∛n), rounded, for the first level and its square for the second level. The recommended first-level value is kept within 2 to 10 (in the CLI, the second level is also capped at the number of opinions)
 - Examples:
-  - 1000 comments: 10→100 (first level → second level)
-  - 8000 comments: 20→400
-  - 125 comments: 5→25
-  - 400 comments: 7→50
-- The defaults are set based on the above, but adjusting them to the number of comments gives the best results
+  - 125 comments: 5→25 (first level → second level)
+  - 400 comments: 7→49
+  - 1000 comments: 10→100
+  - 8000 comments: 10→100 (∛8000 = 20, but the first level is capped at 10)
+- When you load data from a CSV file or an input plugin in the admin screen, these values are filled in as the initial settings. In the CLI, if `hierarchical_clustering.cluster_nums` is omitted, the same calculation is applied to the number of extracted opinions. Adjusting them to the number of comments and your purpose gives better results
 
 ### Steps
 
@@ -80,10 +80,11 @@ To use a local LLM on a machine with a GPU, follow these steps:
    ```
 3. The Ollama service starts and is available from the host on the port set by `OLLAMA_HOST_PORT` in `.env` (default: 11434). The app still connects to `ollama:11434`
    - If another Ollama or other process on the host already uses port 11434, startup fails with `failed to bind host port ... address already in use`. In that case, change `OLLAMA_HOST_PORT` in `.env` to a free port (e.g. `11435`). The app connects via container-to-container networking (`ollama:11434`), so you do not need to change `NEXT_PUBLIC_LOCAL_LLM_ADDRESS`
-4. By default, the `hf.co/elyza/Llama-3-ELYZA-JP-8B-GGUF` model is downloaded automatically
+4. By default, the `gemma4:e4b` model is downloaded automatically
+   - gemma4 is a thinking model. Set `LOCAL_LLM_REASONING_EFFORT=none` in `.env` to turn thinking off; each request takes about a third of the time
 5. Once downloaded, the model can be selected when generating a report
 
-**Prerequisites**:
+**Prerequisites** (when running on an NVIDIA GPU; for PCs without a GPU, see the notes below):
 
 - **Linux** / **Windows**:
 
@@ -92,14 +93,15 @@ To use a local LLM on a machine with a GPU, follow these steps:
   - The equivalent of the NVIDIA Container Toolkit
     - On Linux: nvidia-docker2 / NVIDIA Container Toolkit
     - On Windows: GPU support settings in Docker Desktop
-  - About 5GB or more of free disk space to download and install the default model
+  - About 7GB or more of free disk space to download and install the default model
 
 - **macOS**:
   - Apple Silicon (M1/M2/M3) and most Intel Macs basically do not support NVIDIA GPUs
 
 **Notes**:
 
-- Using a local LLM requires enough GPU memory (8GB or more recommended)
+- When running on a GPU, enough GPU memory is required (8GB or more recommended)
+- PCs without a GPU can run it on the CPU only with `docker compose -f compose.yaml -f compose.cpu.yaml --profile ollama up -d`. 400 opinions take about 1 hour 45 minutes, and 16GB or more of memory is recommended. See [PC requirements for local LLMs](docs/self-hosting/local-llm-pc-requirements.md) (Japanese) for details
 - The first launch may take a while to download the model
 
 ### Google Analytics

@@ -20,7 +20,8 @@ export type PlatformHandoff = {
 
 type Targets = {
   fill: (values: { input: string; question: string; intro: string }) => void;
-  setCsv: (file: File | null) => Promise<void>;
+  setCsv: (file: File | null) => void;
+  setRecommended: (commentCount: number) => void;
   setCsvColumns: (columns: string[]) => void;
   setSelectedCommentColumn: (column: string) => void;
   setSelectedAttributeColumns: (columns: string[]) => void;
@@ -75,8 +76,10 @@ export function usePlatformHandoff(targets: Targets): { state: HandoffState; cou
       const data = event.data.payload as PlatformHandoff;
       const t = latest.current;
       t.fill({ input: data.slug, question: data.title, intro: data.intro || data.title });
-      // 件数からまとまりの数のおすすめを出すところまでは、ファイルを選んだときと同じ処理に任せる
-      await t.setCsv(new File([data.csv], data.fileName, { type: "text/csv" }));
+      // ファイルを選んだときは CsvFileTab が解析して列とまとまりの数のおすすめを決める。
+      // 受け取ったデータは列も件数も分かっているので、ここで同じ値を入れる。
+      t.setCsv(new File([data.csv], data.fileName, { type: "text/csv" }));
+      t.setRecommended(data.count);
       const columns = data.columns.filter((name) => name !== "id");
       latest.current.setCsvColumns(columns);
       latest.current.setSelectedCommentColumn("comment");

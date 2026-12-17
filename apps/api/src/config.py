@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings
 
 # Load .env file into os.environ so plugins can access all settings
@@ -17,7 +17,10 @@ StorageType = Literal["local", "azure_blob", "s3"]
 class Settings(BaseSettings):
     ADMIN_API_KEY: str = Field(env="ADMIN_API_KEY")
     PUBLIC_API_KEY: str = Field(env="PUBLIC_API_KEY")
-    OPENAI_API_KEY: str = Field(env="OPENAI_API_KEY")
+    REPORT_READER_API_KEY: SecretStr | None = None
+    # Gemini・Azure などだけで運用する構成もあるので、OpenAI のキーは任意
+    OPENAI_API_KEY: str | None = Field(env="OPENAI_API_KEY", default=None)
+    REPORT_IMAGE_MODEL: str | None = None
     GEMINI_API_KEY: str | None = Field(env="GEMINI_API_KEY", default=None)
     ENVIRONMENT: Environment = Field(env="ENVIRONMENT", default="production")
 
@@ -55,6 +58,7 @@ class Settings(BaseSettings):
 env_file = os.environ.get("ENV_FILE", ".env")
 settings = Settings(_env_file=env_file)
 # レポート出力ツール側でOpenAI APIを利用できるように、環境変数にセットする
-os.environ["OPENAI_API_KEY"] = settings.OPENAI_API_KEY
+if settings.OPENAI_API_KEY:
+    os.environ["OPENAI_API_KEY"] = settings.OPENAI_API_KEY
 if settings.GEMINI_API_KEY:
     os.environ["GEMINI_API_KEY"] = settings.GEMINI_API_KEY

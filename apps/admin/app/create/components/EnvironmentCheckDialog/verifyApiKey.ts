@@ -10,7 +10,8 @@ type VerificationResult = {
   message: string;
   available_models?: string[];
   error_type?: ErrorType;
-  error_detail?: string;
+  /** プロバイダーの応答から取り出したエラー詳細（HTTP ステータス・コード・メッセージ）。取り出せない時は null */
+  error_detail?: string | null;
 };
 
 export const verifyApiKey = async (provider: string, userApiKey?: string, model?: string, localLLMAddress?: string) => {
@@ -31,37 +32,14 @@ export const verifyApiKey = async (provider: string, userApiKey?: string, model?
       method: "GET",
       cache: "no-store",
       headers,
+      // x-user-api-key は fetch のリダイレクトで外されないので、リダイレクト先へ鍵を転送しない
+      redirect: "error",
     });
 
     const result = (await response.json()) as VerificationResult;
     return {
       result,
       error: !response.ok || !result.success || !!result.error_type,
-    };
-  } catch (error) {
-    console.error("Error verifying API key:", error);
-    return {
-      result: null,
-      error: true,
-    };
-  }
-};
-
-export const verifyChatGptApiKeyWithProvider = async (provider = "openai") => {
-  try {
-    const encodedProvider = encodeURIComponent(provider);
-    const response = await fetch(`${getApiBaseUrl()}/admin/environment/verify-chatgpt?provider=${encodedProvider}`, {
-      method: "GET",
-      headers: {
-        ...(await adminApiHeaders()),
-        "Content-Type": "application/json",
-      },
-    });
-
-    const result = (await response.json()) as VerificationResult;
-    return {
-      result,
-      error: !!result.error_type,
     };
   } catch (error) {
     console.error("Error verifying API key:", error);

@@ -1,7 +1,7 @@
 "use server";
 
-import { getApiBaseUrl } from "@/app/utils/api";
 import { adminApiHeaders } from "@/app/utils/adminHeaders";
+import { getApiBaseUrl } from "@/app/utils/api";
 
 export async function fetchReportStep(slug: string) {
   const response = await fetch(`${getApiBaseUrl()}/admin/reports/${encodeURIComponent(slug)}/status/step-json`, {
@@ -17,6 +17,7 @@ export async function fetchReportStep(slug: string) {
   const body = (await response.json()) as {
     status?: string;
     current_step?: string;
+    steps?: string[] | null;
     error_message?: string | null;
     error_log_excerpt?: string | null;
   };

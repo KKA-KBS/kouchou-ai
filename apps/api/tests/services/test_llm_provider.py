@@ -45,4 +45,5 @@ def test_other_providers_are_left_as_is(test_settings):
         patch("src.services.llm_provider.settings", test_settings),
     ):
         config = {"provider": "local", "local_llm_address": "ollama:11434", "is_embedded_at_local": True}
-        assert apply_server_llm_settings(dict(config)) == config
+        # 元コメント本文の公開だけは、どのプロバイダでも常に止める（src/fork_features.py）
+        assert apply_server_llm_settings(dict(config)) == {**config, "enable_original_comments": False}

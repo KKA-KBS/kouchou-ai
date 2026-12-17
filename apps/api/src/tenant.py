@@ -4,6 +4,8 @@ from contextvars import ContextVar
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
+from src.fork_features import is_disabled_route
+
 _tenant_id: ContextVar[str | None] = ContextVar("tenant_id", default=None)
 
 OPEN_PATHS = {"/", "/health", "/api/health"}
@@ -82,6 +84,9 @@ def resolve_tenant(request: Request) -> str | None:
 
 
 async def tenant_middleware(request: Request, call_next):
+    # このフォークで閉じている機能は、テナントの判定より先に存在しないものとして返す
+    if is_disabled_route(request.method, request.url.path):
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
     try:
         tenant_id = resolve_tenant(request)
     except PermissionError as exc:

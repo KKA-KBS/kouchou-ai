@@ -1,7 +1,7 @@
 "use server";
 
-import type { ReportVisibility } from "@/type";
 import { adminApiHeaders } from "@/app/utils/adminHeaders";
+import type { ReportVisibility } from "@/type";
 import { getApiBaseUrl } from "../../../utils/api";
 
 type Result =

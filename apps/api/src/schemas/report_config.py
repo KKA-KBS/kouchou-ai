@@ -35,8 +35,10 @@ class LLMGroupingConfig(SchemaBaseModel):
     group_count: int | None = None
     discovery_sample_size: int | None = None
     assignment_batch_size: int | None = None
+    use_all_arguments: bool | None = None
     discovery_prompt: str | None = None
     assignment_prompt: str | None = None
+    workers: int | None = None  # 割当バッチの LLM 並列呼び出し数
 
 
 class ReportConfig(SchemaBaseModel):
@@ -48,6 +50,8 @@ class ReportConfig(SchemaBaseModel):
     provider: str | None = None
     analysis_mode: str | None = None  # "hierarchical"（既定） or "llm_grouping"
     is_pubcom: bool | None = None
+    # 元コメント本文を公開レポートに含めるか。再利用画面が /config 経由で読むので ReportConfig にも持たせる
+    enable_original_comments: bool = False
     is_embedded_at_local: bool | None = None
     local_llm_address: str | None = None
     extraction: ExtractionConfig

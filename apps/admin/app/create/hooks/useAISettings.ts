@@ -1,7 +1,7 @@
 import { type ModelOption, modelDescription, useModelCatalog } from "./useModelCatalog";
 export type { ModelOption } from "./useModelCatalog";
-import { type ChangeEvent, useEffect, useState } from "react";
 import { type Provider, normalizeProvider, usesServerEmbedding } from "@/app/utils/llmProviders";
+import { type ChangeEvent, useEffect, useState } from "react";
 
 export type { Provider } from "@/app/utils/llmProviders";
 
@@ -90,6 +90,8 @@ export function useAISettings() {
   const [enableSourceLink, setEnableSourceLink] = useState<boolean>(() =>
     getFromStorage<boolean>(STORAGE_KEYS.ENABLE_SOURCE_LINK, false),
   );
+  // 元コメント本文の公開は入力データごとの判断なので、ブラウザには保存せず毎回 OFF から始める
+  const [enableOriginalComments, setEnableOriginalComments] = useState<boolean>(false);
   const [analysisMode, setAnalysisMode] = useState<AnalysisMode>(() =>
     getFromStorage<AnalysisMode>(STORAGE_KEYS.ANALYSIS_MODE, DEFAULT_ANALYSIS_MODE),
   );
@@ -221,6 +223,14 @@ export function useAISettings() {
   };
 
   /**
+   * 元コメント公開設定変更時のハンドラー
+   */
+  const handleEnableOriginalCommentsChange = (checked: boolean | "indeterminate") => {
+    if (checked === "indeterminate") return;
+    setEnableOriginalComments(checked);
+  };
+
+  /**
    * ユーザーAPIキー変更時のハンドラー
    */
   const handleUserApiKeyChange = (e: ChangeEvent<HTMLInputElement>) => {
@@ -285,6 +295,14 @@ export function useAISettings() {
       return "サーバ内埋め込み（ローカルモデル）が有効なため、ここでの埋め込みモデル選択は使用されません。";
     return embeddingModelError || modelDescription(selectedEmbeddingModel);
   };
+  /**
+   * 作成前確認の費用の目安に使う、選択中モデルの単価（100万トークンあたり USD）。不明なら null。
+   * Azure はサーバー設定の単価（カタログの先頭行）を使い、埋め込みの選択が使われない構成では埋め込み側を不明にする。
+   */
+  const selectedPrices = {
+    chat: (provider === "azure" ? chatModels[0] : selectedModel)?.price ?? null,
+    embedding: (embeddingModelSelectionIgnored ? undefined : selectedEmbeddingModel)?.price ?? null,
+  };
   const getCurrentEmbeddingModels = (): ModelOption[] => {
     if (embeddingModel && !embeddingModels.some((option) => option.value === embeddingModel)) {
       return [{ value: embeddingModel, label: embeddingModel, available: false }, ...embeddingModels];
@@ -322,6 +340,7 @@ export function useAISettings() {
     setIsPubcomMode(true);
     setIsEmbeddedAtLocal(false);
     setEnableSourceLink(false);
+    setEnableOriginalComments(false);
     setAnalysisMode(DEFAULT_ANALYSIS_MODE);
     setLocalLLMAddress(DEFAULT_LOCAL_LLM_ADDRESS);
     setUserApiKey("");
@@ -343,12 +362,14 @@ export function useAISettings() {
     embeddingModel,
     modelError,
     embeddingModelError,
+    selectedPrices,
     reloadModels: catalog.reload,
     catalogWarning: catalog.models.find((option) => option.discovery_warning)?.discovery_warning,
     workers,
     isPubcomMode,
     isEmbeddedAtLocal,
     enableSourceLink,
+    enableOriginalComments,
     analysisMode,
     localLLMAddress,
     userApiKey,
@@ -361,6 +382,7 @@ export function useAISettings() {
     decreaseWorkers,
     handlePubcomModeChange,
     handleEnableSourceLinkChange,
+    handleEnableOriginalCommentsChange,
     handleUserApiKeyChange,
     setLocalLLMAddress,
     getModelDescription,

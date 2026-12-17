@@ -1,5 +1,5 @@
-import { SessionBar } from "@/components/SessionBar";
 import { getImageFromServerSrc } from "@/app/utils/image-src";
+import { SessionBar } from "@/components/SessionBar";
 import { LocalFileNotice } from "@/components/report/LocalFileNotice";
 import { Provider } from "@/components/ui/provider";
 import { GoogleAnalytics } from "@next/third-parties/google";

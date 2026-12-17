@@ -4,6 +4,7 @@ import { adminApiHeaders } from "@/app/utils/adminHeaders";
 import { getApiBaseUrl } from "@/app/utils/api";
 import type { CsvData } from "../parseCsv";
 import type { PromptSettings } from "../types";
+import type { LLMGroupingOptions } from "../types/llmGrouping";
 
 type CreateReportResult = {
   success: boolean;
@@ -47,10 +48,12 @@ export async function createReport({
   workers,
   prompt,
   analysis_mode,
+  llm_grouping,
   is_pubcom,
   inputType,
   is_embedded_at_local,
   enable_source_link,
+  enable_original_comments = false,
   local_llm_address,
   userApiKey,
 }: {
@@ -65,10 +68,12 @@ export async function createReport({
   workers: number;
   prompt: PromptSettings;
   analysis_mode: string;
+  llm_grouping?: LLMGroupingOptions;
   is_pubcom: boolean;
   inputType: string;
   is_embedded_at_local: boolean;
   enable_source_link: boolean;
+  enable_original_comments?: boolean;
   local_llm_address?: string;
   userApiKey?: string;
 }): Promise<CreateReportResult> {
@@ -85,6 +90,8 @@ export async function createReport({
     const response = await fetch(`${getApiBaseUrl()}/admin/reports`, {
       method: "POST",
       headers,
+      // x-user-api-key は fetch のリダイレクトで外されないので、リダイレクト先へ鍵を転送しない
+      redirect: "error",
       body: JSON.stringify({
         input,
         question,
@@ -97,10 +104,12 @@ export async function createReport({
         workers,
         prompt,
         analysis_mode,
+        llm_grouping,
         is_pubcom,
         inputType,
         is_embedded_at_local,
         enable_source_link,
+        enable_original_comments,
         local_llm_address,
       }),
     });

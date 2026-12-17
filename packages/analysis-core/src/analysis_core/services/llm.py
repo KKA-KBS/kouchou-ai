@@ -9,12 +9,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import openai
-from dotenv import load_dotenv
 from openai import AzureOpenAI, OpenAI
-from pydantic import BaseModel
-from tenacity import retry, retry_if_exception, retry_if_exception_type, stop_after_attempt, wait_exponential
+from pydantic import BaseModel, ValidationError
 
-from analysis_core.services.timeouts import DEFAULT_REQUEST_TIMEOUT_SECONDS, positive_timeout
+from analysis_core.env_file import load_env_file
+from analysis_core.services.error_summary import redact_secrets
+from analysis_core.services.rate_limit import call_with_rate_limit, chat_http_client
+from analysis_core.services.timeouts import DEFAULT_REQUEST_TIMEOUT_SECONDS, openai_flex_timeout_from_env
 
 try:  # Optional dependency
     from google import genai
@@ -25,7 +26,7 @@ except (ModuleNotFoundError, ImportError):  # pragma: no cover - library might b
 
 # Load environment variables from .env file if present
 # Look in current directory first, then parent directories
-load_dotenv()
+load_env_file()
 
 
 # Flex Processing (https://developers.openai.com/api/docs/guides/flex-processing)
@@ -35,8 +36,92 @@ _OPENAI_FLEX_EXCLUDED_TOKENS = frozenset(
     {"pro", "chat", "codex", "realtime", "audio", "search", "transcribe", "tts", "image"}
 )
 _OPENAI_FLEX_EXACT_MODELS = frozenset({"o3", "o4-mini"})
-# Flex はレイテンシが大きいため、OpenAI は 15 分程度のタイムアウトを推奨している。
-DEFAULT_OPENAI_FLEX_TIMEOUT_SECONDS = 900
+
+
+class LLMResponseBlockedError(ValueError):
+    """モデルが応答を拒否した・安全フィルタに止められたなどで、応答本文が得られなかった。
+
+    抽出・ラベル生成・意見分類は失敗を例外の型名で記録するので、形式不正の ValueError と
+    区別できる専用の型にする。拒否の文面などの応答本文はメッセージに入れない。
+    """
+
+
+class LLMRefusalError(LLMResponseBlockedError):
+    """モデルが回答を拒否した（OpenAI 系の message.refusal）。"""
+
+
+class LLMSafetyBlockError(LLMResponseBlockedError):
+    """プロバイダの安全・コンテンツフィルタで入力または応答が止められた。"""
+
+
+# Gemini で応答本文が無いまま止まる finish_reason
+_GEMINI_BLOCK_REASONS = frozenset({"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "RECITATION", "IMAGE_SAFETY"})
+# Gemini で入力が止められたときの block_reason（BLOCKED_REASON_UNSPECIFIED 以外）
+_GEMINI_PROMPT_BLOCK_REASONS = frozenset({"SAFETY", "OTHER", "BLOCKLIST", "PROHIBITED_CONTENT", "IMAGE_SAFETY"})
+
+
+def _enum_name(value: Any) -> str | None:
+    """SDK の enum（str 継承）や文字列から名前を取り出す。それ以外は None。"""
+    name = getattr(value, "name", None)
+    if isinstance(name, str):
+        return name
+    return value if isinstance(value, str) else None
+
+
+def _raise_if_openai_response_blocked(response: Any, provider_label: str) -> None:
+    """OpenAI 互換の応答で、拒否・コンテンツフィルタによって本文が無い場合に専用の例外にする。"""
+    choices = getattr(response, "choices", None)
+    if not isinstance(choices, list) or not choices:
+        return
+    choice = choices[0]
+    message = getattr(choice, "message", None)
+    if isinstance(getattr(message, "refusal", None), str) and message.refusal:
+        raise LLMRefusalError(f"{provider_label}: the model refused to answer (message.refusal is set)")
+    if getattr(choice, "finish_reason", None) == "content_filter" and not getattr(message, "content", None):
+        raise _response_blocked_error(provider_label)
+
+
+def _response_blocked_error(provider_label: str) -> LLMSafetyBlockError:
+    """応答がコンテンツフィルタで止められた（finish_reason=content_filter）ときの例外。
+
+    構造化出力（parse）の経路では、SDK が応答を返す前に ContentFilterFinishReasonError を送出するので、
+    呼び出し側でもこれに変換する。
+    """
+    return LLMSafetyBlockError(f"{provider_label}: the response was blocked (finish_reason=content_filter)")
+
+
+def _raise_if_prompt_blocked(error: openai.BadRequestError, provider_label: str) -> None:
+    """入力がコンテンツフィルタに止められた 400（code=content_filter）を LLMSafetyBlockError にする。
+
+    Azure OpenAI は入力が既定のフィルタ（Hate などの severity medium 以上）に当たると、応答ではなく
+    400 を返す。他の 400（モデル名・パラメータの誤り）と違って回答ごとに決まる拒否なので、型で区別する。
+    """
+    if getattr(error, "code", None) != "content_filter":
+        return
+    body = error.body if isinstance(error.body, dict) else {}
+    result = (body.get("innererror") or {}).get("content_filter_result") or {}
+    categories = sorted(name for name, value in result.items() if isinstance(value, dict) and value.get("filtered"))
+    raise LLMSafetyBlockError(
+        f"{provider_label}: the prompt was blocked by the content filter ({', '.join(categories) or 'unknown'})"
+    ) from error
+
+
+def _raise_if_gemini_response_blocked(response: Any) -> None:
+    """Gemini で入力・応答が安全ブロックなどで止められ、本文が無い場合に専用の例外にする。"""
+    feedback = getattr(response, "prompt_feedback", None)
+    block_reason = getattr(feedback, "block_reason", None) if feedback is not None else None
+    if _enum_name(block_reason) in _GEMINI_PROMPT_BLOCK_REASONS:
+        raise LLMSafetyBlockError(f"Gemini: the prompt was blocked (block_reason={_enum_name(block_reason)})")
+    candidates = getattr(response, "candidates", None)
+    if not isinstance(candidates, list) or not candidates:
+        return
+    candidate = candidates[0]
+    finish_reason = getattr(candidate, "finish_reason", None)
+    if _enum_name(finish_reason) not in _GEMINI_BLOCK_REASONS:
+        return
+    content = getattr(candidate, "content", None)
+    if not (getattr(content, "parts", None) if content is not None else None):
+        raise LLMSafetyBlockError(f"Gemini: the response was blocked (finish_reason={_enum_name(finish_reason)})")
 
 
 def _normalize_model_name(model: str | None) -> str:
@@ -47,6 +132,34 @@ def _is_openai_reasoning_model(model: str | None) -> bool:
     """GPT-5/6 系および o 系の推論モデルは temperature の指定を受け付けない。"""
     normalized = _normalize_model_name(model)
     return normalized.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+
+
+def _is_azure_reasoning_deployment(deployment: str | None) -> bool:
+    """Azure のチャットデプロイが推論モデル（temperature を受け付けない）かどうか
+
+    Azure のデプロイ名は管理者が自由に付けるので、モデル名と一致するとは限らない。
+    1. AZURE_CHATCOMPLETION_REASONING が true / false なら、それに従う（明示指定）
+    2. そうでなければ、AZURE_CHATCOMPLETION_MODEL_NAME（実モデル名）とデプロイ名の
+       どちらかが推論モデル名なら推論モデルとみなす
+
+    推論モデルに temperature=0 を送ると 400 になるが、通常モデルから temperature を外しても
+    決定性が下がるだけで失敗はしない。MODEL_NAME に表示名（例: 'Azure GPT-5 mini'）が入っている
+    既存環境もあるので、どちらか一方でも推論モデルに見えれば外す側に倒す。
+    推論モデルに見えるデプロイ名で通常モデルを使う場合は REASONING=false を明示する。
+    """
+    override = (os.getenv("AZURE_CHATCOMPLETION_REASONING") or "").strip().lower()
+    if override in {"1", "true", "on", "yes"}:
+        return True
+    if override in {"0", "false", "off", "no"}:
+        return False
+    if override and override != "auto":
+        logging.warning(
+            f"AZURE_CHATCOMPLETION_REASONING={override!r} は解釈できないため、モデル名から自動判定します"
+            "（true / false / auto のいずれかを指定してください）"
+        )
+
+    model_name = os.getenv("AZURE_CHATCOMPLETION_MODEL_NAME")
+    return _is_openai_reasoning_model(model_name) or _is_openai_reasoning_model(deployment)
 
 
 def _model_supports_openai_flex(model: str | None) -> bool:
@@ -75,16 +188,11 @@ def _should_use_openai_flex(model: str | None) -> bool:
 
 
 def _openai_flex_timeout_seconds(timeout_seconds: int) -> int:
-    """Flex 利用時のタイムアウト。通常のタイムアウトと OPENAI_FLEX_TIMEOUT_SECONDS の大きい方を使う。"""
-    # 空文字は未設定として扱う (.env.example の空欄をそのまま使えるように)
-    raw = (os.getenv("OPENAI_FLEX_TIMEOUT_SECONDS") or "").strip() or str(DEFAULT_OPENAI_FLEX_TIMEOUT_SECONDS)
-    try:
-        flex_timeout = positive_timeout(raw)
-    except ValueError as exc:
-        raise ValueError(
-            f"OPENAI_FLEX_TIMEOUT_SECONDS must be a positive integer number of seconds (got {raw!r})"
-        ) from exc
-    return max(timeout_seconds, flex_timeout)
+    """Flex 利用時のタイムアウト。通常のタイムアウトと OPENAI_FLEX_TIMEOUT_SECONDS の大きい方を使う。
+
+    不正な値は起動時の validate_api_keys で変数名つきのエラーにして止める。
+    """
+    return max(timeout_seconds, openai_flex_timeout_from_env())
 
 
 def _is_openai_flex_unavailable(error: openai.RateLimitError) -> bool:
@@ -92,22 +200,42 @@ def _is_openai_flex_unavailable(error: openai.RateLimitError) -> bool:
     return getattr(error, "code", None) == "resource_unavailable"
 
 
-def _is_retryable_rate_limit(error: BaseException) -> bool:
-    """Flex のリソース不足はリトライせず即座に標準処理へ切り替えるため、リトライ対象から外す。"""
-    return isinstance(error, openai.RateLimitError) and not _is_openai_flex_unavailable(error)
+def _parse_structured_completion(client: OpenAI | AzureOpenAI, payload: dict[str, Any]):
+    """構造化出力（beta.chat.completions.parse）を送る。検証で弾かれた応答の usage も失わない。
+
+    SDK はスキーマに合わない応答を、completion を付けずに ValidationError で弾く。応答は課金済みなので、
+    生の応答を受け取ってから parse し、ValidationError に usage（入力・出力・合計）を持たせて送出する。
+    呼び出し側は token_usage_of_rejected_response で読む。
+    """
+    raw_response = client.beta.chat.completions.with_raw_response.parse(**payload)
+    try:
+        return raw_response.parse()
+    except ValidationError as e:
+        e.usage = _extract_raw_token_usage(raw_response)
+        raise
 
 
-@retry(
-    retry=retry_if_exception(_is_retryable_rate_limit),
-    wait=wait_exponential(multiplier=3, min=3, max=20),
-    stop=stop_after_attempt(3),
-    reraise=True,
-)
+def token_usage_of_rejected_response(error: Exception) -> tuple[int, int, int]:
+    """受け取った後に弾かれた応答の、課金済みのトークン数（入力・出力・合計）。取れなければ 0。
+
+    - 構造化出力の検証で弾かれた ValidationError：_parse_structured_completion が付けた usage
+    - 途中切れの LengthFinishReasonError：SDK が付けた completion.usage
+    """
+    usage = getattr(error, "usage", None)
+    if isinstance(usage, tuple) and len(usage) == 3:
+        return usage
+    usage = getattr(getattr(error, "completion", None), "usage", None)
+    if usage is None:
+        return 0, 0, 0
+    return usage.prompt_tokens or 0, usage.completion_tokens or 0, usage.total_tokens or 0
+
+
+# 429 の送り直しは request_to_chat_ai（services/rate_limit.py）だけが行う
 def _send_openai_chat_request(client: OpenAI, payload: dict[str, Any], use_pydantic: bool):
     """同じ service_tier のまま rate limit をリトライする。tier の切り替えは呼び出し側で行う。"""
     if use_pydantic:
         # Use beta.chat.completions.parse for Pydantic BaseModel
-        return client.beta.chat.completions.parse(**payload)
+        return _parse_structured_completion(client, payload)
     return client.chat.completions.create(**payload)
 
 
@@ -147,7 +275,11 @@ def request_to_openai(
     token_usage_output = 0  # 出力トークン使用量を追跡する変数
     token_usage_total = 0  # 合計トークン使用量を追跡する変数
 
-    client = OpenAI(api_key=user_api_key) if user_api_key else OpenAI()
+    client = (
+        OpenAI(api_key=user_api_key, http_client=chat_http_client())
+        if user_api_key
+        else OpenAI(http_client=chat_http_client())
+    )
 
     use_pydantic = isinstance(json_schema, type) and issubclass(json_schema, BaseModel)
     if use_pydantic:
@@ -168,7 +300,9 @@ def request_to_openai(
             # Flex はリソース不足時に 429 (resource_unavailable) を返し、課金されない。
             # "auto" は自動選択で再び Flex になり得るため、"default" で標準処理を明示する。
             # 以降のリトライは標準処理のみで行い、Flex を叩き直さない。
-            logging.warning(f"OpenAI Flex processing unavailable, falling back to standard tier: {e}")
+            logging.warning(
+                f"OpenAI Flex processing unavailable, falling back to standard tier: {redact_secrets(str(e), (user_api_key,))}"
+            )
             fallback_payload = {**payload, "service_tier": "default", "timeout": timeout_seconds}
             response = _send_openai_chat_request(client, fallback_payload, use_pydantic)
 
@@ -177,24 +311,23 @@ def request_to_openai(
             token_usage_output = response.usage.completion_tokens or 0
             token_usage_total = response.usage.total_tokens or 0
 
+        _raise_if_openai_response_blocked(response, "OpenAI")
         return response.choices[0].message.content, token_usage_input, token_usage_output, token_usage_total
     except openai.RateLimitError as e:
-        logging.warning(f"OpenAI API rate limit hit: {e}")
+        logging.warning(f"OpenAI API rate limit hit: {redact_secrets(str(e), (user_api_key,))}")
         raise
     except openai.AuthenticationError as e:
-        logging.error(f"OpenAI API authentication error: {str(e)}")
+        logging.error(f"OpenAI API authentication error: {redact_secrets(str(e), (user_api_key,))}")
         raise
     except openai.BadRequestError as e:
-        logging.error(f"OpenAI API bad request error: {str(e)}")
+        logging.error(f"OpenAI API bad request error: {redact_secrets(str(e), (user_api_key,))}")
+        _raise_if_prompt_blocked(e, "OpenAI")
         raise
+    except openai.ContentFilterFinishReasonError as e:
+        raise _response_blocked_error("OpenAI") from e
 
 
-@retry(
-    retry=retry_if_exception_type(openai.RateLimitError),
-    wait=wait_exponential(multiplier=1, min=2, max=20),
-    stop=stop_after_attempt(3),
-    reraise=True,
-)
+# 429 の送り直しは request_to_chat_ai（services/rate_limit.py）だけが行う
 def request_to_azure_chatcompletion(
     messages: list[dict],
     is_json: bool = False,
@@ -232,6 +365,7 @@ def request_to_azure_chatcompletion(
         api_version=api_version,
         azure_endpoint=azure_endpoint,
         api_key=api_key,
+        http_client=chat_http_client(),
     )
     # Set response format based on parameters
 
@@ -246,17 +380,24 @@ def request_to_azure_chatcompletion(
                 "response_format": json_schema,
                 "timeout": timeout_seconds,
             }
-            # 推論モデル(o系/GPT-5,6系)は temperature 指定を拒否するため、
-            # OpenAI 経路と同様に deployment 名で判定して temperature を外す。
-            if not _is_openai_reasoning_model(deployment):
+            # 推論モデル(o系/GPT-5,6系)は temperature 指定を拒否するため外す。
+            # 判定は明示指定、なければ実モデル名・デプロイ名のどちらかが推論モデル名か。
+            if not _is_azure_reasoning_deployment(deployment):
                 parse_kwargs["temperature"] = 0
-            response = client.beta.chat.completions.parse(**parse_kwargs)
+            response = _parse_structured_completion(client, parse_kwargs)
             if hasattr(response, "usage") and response.usage:
                 token_usage_input = response.usage.prompt_tokens or 0
                 token_usage_output = response.usage.completion_tokens or 0
                 token_usage_total = response.usage.total_tokens or 0
+            _raise_if_openai_response_blocked(response, "Azure OpenAI")
+            parsed_message = response.choices[0].message.parsed
+            if parsed_message is None:
+                finish_reason = getattr(response.choices[0], "finish_reason", None)
+                raise ValueError(
+                    f"Azure OpenAI: the structured response has no parsed content (finish_reason={finish_reason})"
+                )
             return (
-                response.choices[0].message.parsed.model_dump(),
+                parsed_message.model_dump(),
                 token_usage_input,
                 token_usage_output,
                 token_usage_total,
@@ -275,9 +416,9 @@ def request_to_azure_chatcompletion(
                 "seed": 0,
                 "timeout": timeout_seconds,
             }
-            # 推論モデル(o系/GPT-5,6系)は temperature 指定を拒否するため、
-            # OpenAI 経路と同様に deployment 名で判定して temperature を外す。
-            if not _is_openai_reasoning_model(deployment):
+            # 推論モデル(o系/GPT-5,6系)は temperature 指定を拒否するため外す。
+            # 判定は明示指定、なければ実モデル名・デプロイ名のどちらかが推論モデル名か。
+            if not _is_azure_reasoning_deployment(deployment):
                 payload["temperature"] = 0
             if response_format:
                 payload["response_format"] = response_format
@@ -289,16 +430,20 @@ def request_to_azure_chatcompletion(
                 token_usage_output = response.usage.completion_tokens or 0
                 token_usage_total = response.usage.total_tokens or 0
 
+            _raise_if_openai_response_blocked(response, "Azure OpenAI")
             return response.choices[0].message.content, token_usage_input, token_usage_output, token_usage_total
     except openai.RateLimitError as e:
-        logging.warning(f"OpenAI API rate limit hit: {e}")
+        logging.warning(f"OpenAI API rate limit hit: {redact_secrets(str(e), (api_key,))}")
         raise
     except openai.AuthenticationError as e:
-        logging.error(f"OpenAI API authentication error: {str(e)}")
+        logging.error(f"OpenAI API authentication error: {redact_secrets(str(e), (api_key,))}")
         raise
     except openai.BadRequestError as e:
-        logging.error(f"OpenAI API bad request error: {str(e)}")
+        logging.error(f"OpenAI API bad request error: {redact_secrets(str(e), (api_key,))}")
+        _raise_if_prompt_blocked(e, "Azure OpenAI")
         raise
+    except openai.ContentFilterFinishReasonError as e:
+        raise _response_blocked_error("Azure OpenAI") from e
 
 
 def request_to_gemini_chatcompletion(
@@ -439,6 +584,8 @@ def request_to_gemini_chatcompletion(
             except Exception as log_ex:
                 logging.debug("[Gemini] Response meta logging failed: %s", log_ex)
 
+            # 安全ブロックでは response.text が None になり、呼び出し側で形式不正と区別できなくなる
+            _raise_if_gemini_response_blocked(response)
             text = response.text
             if isinstance(json_schema, type) and issubclass(json_schema, BaseModel):
                 try:
@@ -455,25 +602,25 @@ def request_to_gemini_chatcompletion(
         except genai_errors.ClientError as e:
             error_code = getattr(e, "code", None)
             if error_code == 401:
-                logging.error(f"Gemini API authentication error: {e}")
+                logging.error(f"Gemini API authentication error: {redact_secrets(str(e), (api_key,))}")
                 raise
             if error_code == 400:
-                logging.error(f"Gemini API bad request error: {e}")
+                logging.error(f"Gemini API bad request error: {redact_secrets(str(e), (api_key,))}")
                 raise
             if error_code == 429:
                 pass  # Handle rate limit below
             else:
-                logging.error(f"Gemini API client error: {e}")
+                logging.error(f"Gemini API client error: {redact_secrets(str(e), (api_key,))}")
                 raise
         except genai_errors.ServerError as e:
-            logging.error(f"Gemini API server error: {e}")
+            logging.error(f"Gemini API server error: {redact_secrets(str(e), (api_key,))}")
             raise
         except Exception as e:
             error_code = getattr(e, "code", None)
             is_rate_limit = error_code == 429
 
             if not is_rate_limit:
-                logging.error(f"Gemini API error: {e}")
+                logging.error(f"Gemini API error: {redact_secrets(str(e), (api_key,))}")
                 raise
 
         # Rate limit handling with exponential backoff
@@ -527,6 +674,108 @@ def resolve_local_llm_base_url(address: str) -> str:
 
 _resolve_local_llm_base_url = resolve_local_llm_base_url
 
+_LOCAL_LLM_NO_API_KEY = "not-needed"  # Ollama / LM Studio は認証不要
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+_warned_local_llm_key_without_allowlist = False
+
+
+def _local_llm_base_url_identity(base_url: str) -> tuple:
+    """base URL を比較用に正規化する（スキーム・ホストの大小文字、既定ポート、末尾の / を揃える）"""
+    parts = urlsplit(base_url)
+    scheme = parts.scheme.lower()
+    port = parts.port or _DEFAULT_PORTS.get(scheme)
+    return (
+        scheme,
+        parts.username,
+        parts.password,
+        (parts.hostname or "").lower(),
+        port,
+        parts.path.rstrip("/"),
+        parts.query,
+    )
+
+
+def resolve_local_llm_api_key(base_url: str) -> str:
+    """`base_url`（resolve_local_llm_base_url の結果）へ送る API キーを返す
+
+    LOCAL_LLM_API_KEY は認証付きの OpenAI 互換ゲートウェイ向けの鍵。LOCAL_LLM_ALLOWED_BASE_URLS
+    （カンマ区切り。`address` と同じ形式で書ける）に一致する接続先にだけ付け、それ以外には
+    `"not-needed"` を送る。管理画面のモデル一覧は入力途中のアドレスでも自動取得するので、
+    打ち間違えた接続先へ鍵を送らないようにする。許可リストが空なら従来どおりどの接続先にも付ける。
+    モデル一覧・接続確認・パイプライン（チャット・埋め込み）のすべてがこの判定を使う。
+    """
+    global _warned_local_llm_key_without_allowlist
+
+    api_key = os.environ.get("LOCAL_LLM_API_KEY") or ""
+    if not api_key:
+        return _LOCAL_LLM_NO_API_KEY
+
+    raw_allowlist = os.environ.get("LOCAL_LLM_ALLOWED_BASE_URLS", "")
+    entries = [entry.strip() for entry in raw_allowlist.split(",") if entry.strip()]
+    if not raw_allowlist.strip():
+        if not _warned_local_llm_key_without_allowlist:
+            _warned_local_llm_key_without_allowlist = True
+            logging.warning(
+                "LOCAL_LLM_API_KEY is set but LOCAL_LLM_ALLOWED_BASE_URLS is empty; "
+                "the key is sent to any local LLM address. Set LOCAL_LLM_ALLOWED_BASE_URLS "
+                "to the gateway base URL(s) to restrict it."
+            )
+        return api_key
+
+    try:
+        target = _local_llm_base_url_identity(base_url)
+    except ValueError:
+        return _LOCAL_LLM_NO_API_KEY
+    for index, entry in enumerate(entries):
+        try:
+            allowed = _local_llm_base_url_identity(resolve_local_llm_base_url(entry))
+        except ValueError:
+            # 項目に認証情報が含まれうるので、値そのものはログに出さない
+            logging.warning("Ignoring an invalid entry (#%d) in LOCAL_LLM_ALLOWED_BASE_URLS", index + 1)
+            continue
+        if allowed == target:
+            return api_key
+    return _LOCAL_LLM_NO_API_KEY
+
+
+def _to_strict_json_schema(schema: Any) -> Any:
+    """pydantic のスキーマを、OpenAI の strict 構造化出力が受け付ける形に直したコピーを返す
+
+    strict:true では、すべての object に additionalProperties:false が要り、properties のキーは
+    すべて required に入っていなければならない（openai SDK の parse が内部で行う変換と同じ規則）。
+    pydantic の model_json_schema() はこれを出さないので、$defs の中も含めて再帰的に補う。
+    SDK の変換関数は private API なので使わない。
+    """
+    if isinstance(schema, list):
+        return [_to_strict_json_schema(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+
+    strict = {key: _to_strict_json_schema(value) for key, value in schema.items()}
+    for key in ("properties", "$defs", "definitions"):
+        # 名前→スキーマの対応表は、キーそのものをスキーマのキーワードとして扱わない
+        if isinstance(schema.get(key), dict):
+            strict[key] = {name: _to_strict_json_schema(child) for name, child in schema[key].items()}
+    if strict.get("type") == "object" or isinstance(strict.get("properties"), dict):
+        # dict[str, X] のように additionalProperties にスキーマが入っている場合は触らない
+        strict.setdefault("additionalProperties", False)
+        properties = strict.get("properties")
+        if isinstance(properties, dict):
+            strict["required"] = list(properties)
+    return strict
+
+
+def local_llm_reasoning_effort() -> str | None:
+    """LocalLLM に送る reasoning_effort（環境変数 LOCAL_LLM_REASONING_EFFORT）。未設定・空なら送らない。
+
+    gemma-4 などの思考型モデルは、OpenAI 互換の窓口でも既定で思考してから答えるので、CPU では
+    1 件あたり 3 倍ほど時間がかかる（#471）。`none` を設定すると思考を止めて送る。Ollama と
+    llama.cpp の llama-server は要求ごとの reasoning_effort を受け付ける。受け付けない接続先も
+    あるので（値の種類は接続先とモデルで違う）、既定では何も送らない。
+    """
+    value = (os.environ.get("LOCAL_LLM_REASONING_EFFORT") or "").strip()
+    return value or None
+
 
 def request_to_local_llm(
     messages: list[dict],
@@ -556,12 +805,13 @@ def request_to_local_llm(
     token_usage_total = 0  # 合計トークン使用量を追跡する変数
 
     base_url = _resolve_local_llm_base_url(address)
-    api_key = os.environ.get("LOCAL_LLM_API_KEY", "not-needed")
+    api_key = resolve_local_llm_api_key(base_url)
 
     try:
         client = OpenAI(
             base_url=base_url,
             api_key=api_key,
+            http_client=chat_http_client(),
         )
 
         response_format = None
@@ -575,7 +825,8 @@ def request_to_local_llm(
                 "json_schema": {
                     "name": json_schema.__name__,
                     "strict": True,  # ← スキーマ逸脱を弾く
-                    "schema": json_schema.schema(),
+                    # 社内ゲートウェイ経由で OpenAI / Azure の strict 検証に中継されても 400 にならない形にする
+                    "schema": _to_strict_json_schema(json_schema.model_json_schema()),
                 },
             }
 
@@ -590,6 +841,9 @@ def request_to_local_llm(
 
         if response_format:
             payload["response_format"] = response_format
+        reasoning_effort = local_llm_reasoning_effort()
+        if reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
 
         response = client.chat.completions.create(**payload)
 
@@ -598,10 +852,11 @@ def request_to_local_llm(
             token_usage_output = response.usage.completion_tokens or 0
             token_usage_total = response.usage.total_tokens or 0
 
+        _raise_if_openai_response_blocked(response, "LocalLLM")
         return response.choices[0].message.content, token_usage_input, token_usage_output, token_usage_total
     except Exception as e:
         logging.error(
-            f"LocalLLM API error: {e}, model:{model}, address:{address}, is_json:{is_json}, json_schema:{json_schema}, response_format:{response_format}"
+            f"LocalLLM API error: {redact_secrets(str(e))}, model:{model}, address:{address}, is_json:{is_json}, json_schema:{json_schema}, response_format:{response_format}"
         )
         raise
 
@@ -637,7 +892,31 @@ def request_to_chat_ai(
         - provider="gemini": Google Gemini APIを使用
         - provider="bedrock": Amazon Bedrock を OpenAI 互換のゲートウェイ（LiteLLM）経由で使用。
           接続先は local_llm_address で、省略時の既定値は持たない
+        - 429（rate limit）は失敗として返さず、待って送り直す。同時に送る数もプロセス全体で自動で下げる
+          （services/rate_limit.py）。Gemini は 429 を独自に送り直すので、この仕組みを通さない。
     """
+
+    def dispatch():
+        return _dispatch_chat_request(
+            messages, model, is_json, json_schema, provider, local_llm_address, user_api_key, timeout_seconds
+        )
+
+    if provider == "gemini":
+        # 送り直しの最中に共通の枠を占有せず、OpenAI 互換の経路の 429 による一時停止にも巻き込まれないようにする
+        return dispatch()
+    return call_with_rate_limit(dispatch)
+
+
+def _dispatch_chat_request(
+    messages: list[dict],
+    model: str,
+    is_json: bool,
+    json_schema: dict | type[BaseModel] | None,
+    provider: str,
+    local_llm_address: str | None,
+    user_api_key: str | None,
+    timeout_seconds: int,
+) -> tuple[str, int, int, int]:
     if provider == "azure":
         return request_to_azure_chatcompletion(messages, is_json, json_schema, user_api_key, timeout_seconds)
     elif provider == "openai":
@@ -693,7 +972,7 @@ def request_to_local_llm_embed(args, model, address="localhost:11434"):
         埋め込みベクトルのリスト
     """
     base_url = _resolve_local_llm_base_url(address)
-    api_key = os.environ.get("LOCAL_LLM_API_KEY", "not-needed")
+    api_key = resolve_local_llm_api_key(base_url)
 
     try:
         client = OpenAI(
@@ -714,7 +993,7 @@ def request_to_local_llm_embed(args, model, address="localhost:11434"):
         #     （wrong model のまま成果物が出る）
         # 黙ってモデルを swap せず、原因の分かる形で fail-fast する。サーバー内蔵の
         # 埋め込みモデルを使いたい場合は is_embedded_at_local を有効にすること。
-        logging.error(f"LocalLLM embedding API error: {e}")
+        logging.error(f"LocalLLM embedding API error: {redact_secrets(str(e))}")
         raise RuntimeError(
             f"ローカルLLMの埋め込みAPI呼び出しに失敗しました (model={model!r}, address={address!r}): {e}. "
             "エンドポイント・モデル設定を確認してください。"
@@ -1148,6 +1427,30 @@ def _extract_json_text(content: str | None) -> str | None:
     return candidate
 
 
+class _OpenRouterStructuredOutputIgnored(Exception):
+    """parse が HTTP 200 の応答を受け取った後、内容がスキーマに合わず検証で失敗した
+
+    応答は受け取り済み（課金済み）なので、そのトークン数を usage に持たせて呼び出し側で合算する。
+    """
+
+    def __init__(self, usage: tuple[int, int, int], cause: Exception):
+        super().__init__(f"structured output did not match the schema: {cause}")
+        self.usage = usage
+
+
+def _extract_raw_token_usage(raw_response: Any) -> tuple[int, int, int]:
+    """生の HTTP 応答の JSON から usage を読む。読めなければ 0 とする"""
+    try:
+        usage = raw_response.http_response.json().get("usage") or {}
+        return (
+            int(usage.get("prompt_tokens") or 0),
+            int(usage.get("completion_tokens") or 0),
+            int(usage.get("total_tokens") or 0),
+        )
+    except Exception:
+        return (0, 0, 0)
+
+
 def _openrouter_structured_parse(
     client: OpenAI,
     model: str,
@@ -1155,8 +1458,13 @@ def _openrouter_structured_parse(
     json_schema: type[BaseModel],
     timeout_seconds: int,
 ) -> tuple[str, int, int, int]:
-    """structured outputs 対応モデル向け: beta.chat.completions.parse を使う既存経路。"""
-    response = client.beta.chat.completions.parse(
+    """structured outputs 対応モデル向け: beta.chat.completions.parse を使う既存経路。
+
+    response_format を無視したモデルの応答は、SDK の parse が受け取った後の検証で ValidationError になる。
+    その場合も 1 回目の課金済みトークンを失わないよう、生の応答を受け取ってから parse し、
+    検証に失敗したら usage を持たせた _OpenRouterStructuredOutputIgnored を投げる。
+    """
+    raw_response = client.beta.chat.completions.with_raw_response.parse(
         model=model,
         messages=messages,
         temperature=0,
@@ -1165,7 +1473,12 @@ def _openrouter_structured_parse(
         response_format=json_schema,
         timeout=timeout_seconds,
     )
+    try:
+        response = raw_response.parse()
+    except ValidationError as e:
+        raise _OpenRouterStructuredOutputIgnored(_extract_raw_token_usage(raw_response), e) from e
     token_usage_input, token_usage_output, token_usage_total = _extract_token_usage(response)
+    _raise_if_openai_response_blocked(response, "OpenRouter")
     return response.choices[0].message.content, token_usage_input, token_usage_output, token_usage_total
 
 
@@ -1175,8 +1488,11 @@ def _openrouter_json_fallback(
     messages: list[dict],
     json_schema: dict | type[BaseModel] | None,
     timeout_seconds: int,
+    api_key: str | None = None,
 ) -> tuple[str, int, int, int]:
     """structured outputs 非対応モデル向けのフォールバック経路。
+
+    `api_key` はログの伏せ字に使う（環境変数に無い、引数で渡されたキーも完全一致で伏せる）。
 
     ローカル LLM 経路と同様に `chat.completions.create` を使い、
     まず `response_format={"type": "json_object"}` を試す。これも非対応なら
@@ -1218,13 +1534,14 @@ def _openrouter_json_fallback(
         try:
             response = client.chat.completions.create(**payload)
             token_usage_input, token_usage_output, token_usage_total = _extract_token_usage(response)
+            _raise_if_openai_response_blocked(response, "OpenRouter")
             content = _extract_json_text(response.choices[0].message.content)
             return content, token_usage_input, token_usage_output, token_usage_total
         except openai.BadRequestError as e:
             last_error = e
             logging.warning(
                 "OpenRouter JSON fallback attempt failed "
-                f"(model={model}, response_format={payload.get('response_format')}): {e}"
+                f"(model={model}, response_format={payload.get('response_format')}): {redact_secrets(str(e), (api_key,))}"
             )
             continue
     # すべての fallback 試行が BadRequestError で失敗
@@ -1232,12 +1549,7 @@ def _openrouter_json_fallback(
     raise last_error
 
 
-@retry(
-    retry=retry_if_exception_type(openai.RateLimitError),
-    wait=wait_exponential(multiplier=3, min=3, max=20),
-    stop=stop_after_attempt(3),
-    reraise=True,
-)
+# 429 の送り直しは request_to_chat_ai（services/rate_limit.py）だけが行う
 def request_to_openrouter_chatcompletion(
     messages: list[dict],
     model: str,
@@ -1253,6 +1565,7 @@ def request_to_openrouter_chatcompletion(
     client = OpenAI(
         base_url="https://openrouter.ai/api/v1",
         api_key=api_key,
+        http_client=chat_http_client(),
     )
 
     use_pydantic = isinstance(json_schema, type) and issubclass(json_schema, BaseModel)
@@ -1262,18 +1575,31 @@ def request_to_openrouter_chatcompletion(
 
     try:
         if use_pydantic:
+            # 取り直す前の課金済みリクエストのトークン数（入力・出力・合計）
+            spent_usage = (0, 0, 0)
             if not prefer_json_fallback:
                 try:
                     return _openrouter_structured_parse(client, model, messages, json_schema, timeout_seconds)
-                except openai.BadRequestError as e:
-                    # structured outputs 非対応モデルは 400 で落ちるため JSON モードへ切り替える
+                except (openai.BadRequestError, ValidationError, _OpenRouterStructuredOutputIgnored) as e:
+                    # structured outputs 非対応モデルは 400 で落ちるため JSON モードへ切り替える。
+                    # 400 にならず response_format を無視するモデルもあり、コードフェンス付きの JSON を
+                    # 返すと SDK の parse が検証で失敗する。これも JSON モードで取り直す。
+                    # 後者は 1 回目も課金済みなので、そのトークン数を取り直しの分に足して返す
+                    if isinstance(e, _OpenRouterStructuredOutputIgnored):
+                        spent_usage = e.usage
                     logging.warning(
-                        f"OpenRouter structured outputs unsupported (model={model}); falling back to JSON mode: {e}"
+                        f"OpenRouter structured outputs unsupported (model={model}); falling back to JSON mode: {redact_secrets(str(e), (api_key,))}"
                     )
-            return _openrouter_json_fallback(client, model, messages, json_schema, timeout_seconds)
+            content, *fallback_usage = _openrouter_json_fallback(
+                client, model, messages, json_schema, timeout_seconds, api_key
+            )
+            token_usage_input, token_usage_output, token_usage_total = (
+                spent + added for spent, added in zip(spent_usage, fallback_usage, strict=True)
+            )
+            return content, token_usage_input, token_usage_output, token_usage_total
 
         if structured_dict_schema and prefer_json_fallback:
-            return _openrouter_json_fallback(client, model, messages, json_schema, timeout_seconds)
+            return _openrouter_json_fallback(client, model, messages, json_schema, timeout_seconds, api_key)
 
         payload: dict[str, Any] = {
             "model": model,
@@ -1296,20 +1622,21 @@ def request_to_openrouter_chatcompletion(
                 raise
             # dict スキーマでも structured outputs 非対応なら JSON モードへ fallback
             logging.warning(
-                f"OpenRouter structured outputs unsupported (model={model}); falling back to JSON mode: {e}"
+                f"OpenRouter structured outputs unsupported (model={model}); falling back to JSON mode: {redact_secrets(str(e), (api_key,))}"
             )
-            return _openrouter_json_fallback(client, model, messages, json_schema, timeout_seconds)
+            return _openrouter_json_fallback(client, model, messages, json_schema, timeout_seconds, api_key)
 
         token_usage_input, token_usage_output, token_usage_total = _extract_token_usage(response)
+        _raise_if_openai_response_blocked(response, "OpenRouter")
         return response.choices[0].message.content, token_usage_input, token_usage_output, token_usage_total
     except openai.RateLimitError as e:
-        logging.warning(f"OpenRouter API rate limit hit: {e}")
+        logging.warning(f"OpenRouter API rate limit hit: {redact_secrets(str(e), (api_key,))}")
         raise
     except openai.AuthenticationError as e:
-        logging.error(f"OpenRouter API authentication error: {str(e)}")
+        logging.error(f"OpenRouter API authentication error: {redact_secrets(str(e), (api_key,))}")
         raise
     except openai.BadRequestError as e:
-        logging.error(f"OpenRouter API bad request error: {str(e)}")
+        logging.error(f"OpenRouter API bad request error: {redact_secrets(str(e), (api_key,))}")
         raise
 
 

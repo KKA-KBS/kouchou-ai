@@ -70,6 +70,7 @@ def test_llm_grouping_specs_treat_prompt_changes_as_dependencies():
 
     assert "discovery_prompt" in llm_grouping_spec["dependencies"]["params"]
     assert "assignment_prompt" in llm_grouping_spec["dependencies"]["params"]
+    assert "use_all_arguments" in llm_grouping_spec["dependencies"]["params"]
 
 
 def test_llm_grouping_specs_treat_supervised_options_as_dependencies():
@@ -90,7 +91,12 @@ def test_llm_grouping_specs_treat_supervised_options_as_dependencies():
     assert "other_group_label" in llm_grouping_spec["dependencies"]["params"]
 
 
-def test_llm_grouping_step_creates_viewer_compatible_outputs(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("use_all_arguments", "incomplete"),
+    [(False, False), (True, False), (True, True)],
+    ids=["sample-and-batches", "all", "incomplete-all"],
+)
+def test_llm_grouping_step_creates_viewer_compatible_outputs(tmp_path, monkeypatch, use_all_arguments, incomplete):
     """The step should cluster arguments directly with LLM and preserve embedding-based coordinates."""
     llm_grouping_step = importlib.import_module("analysis_core.steps.llm_grouping")
 
@@ -143,7 +149,14 @@ def test_llm_grouping_step_creates_viewer_compatible_outputs(tmp_path, monkeypat
         },
     ]
 
+    if use_all_arguments:
+        last_batch = responses.pop()
+        if not incomplete:
+            responses[1]["assignments"].extend(last_batch["assignments"])
+    requests = []
+
     def fake_request_to_chat_ai(**kwargs):
+        requests.append(kwargs["messages"][-1]["content"])
         response = responses.pop(0)
         return response, 10, 5, 15
 
@@ -156,8 +169,9 @@ def test_llm_grouping_step_creates_viewer_compatible_outputs(tmp_path, monkeypat
         "provider": "local",
         "llm_grouping": {
             "group_count": 2,
-            "discovery_sample_size": 3,
+            "discovery_sample_size": 2,
             "assignment_batch_size": 2,
+            "use_all_arguments": use_all_arguments,
             "discovery_prompt": "discover",
             "assignment_prompt": "assign",
             "model": "dummy-model",
@@ -165,7 +179,18 @@ def test_llm_grouping_step_creates_viewer_compatible_outputs(tmp_path, monkeypat
         "hierarchical_clustering": {"cluster_nums": [2, 4]},
     }
 
+    if incomplete:
+        with pytest.raises(ValueError, match="全件一括の割り当て結果が不完全"):
+            llm_grouping_step.llm_grouping(config)
+        assert not (output_dir / "hierarchical_clusters.csv").exists()
+        return
+
     llm_grouping_step.llm_grouping(config)
+    assert len(requests) == (2 if use_all_arguments else 3)
+    arguments = args_df["argument"].to_list()
+    assert sum(argument in requests[0] for argument in arguments) == (3 if use_all_arguments else 2)
+    if use_all_arguments:
+        assert all(argument in requests[1] for argument in arguments)
 
     clusters = pl.read_csv(output_dir / "hierarchical_clusters.csv")
     labels = pl.read_csv(output_dir / "hierarchical_merge_labels.csv")
@@ -173,7 +198,7 @@ def test_llm_grouping_step_creates_viewer_compatible_outputs(tmp_path, monkeypat
     assert clusters.columns == ["arg-id", "argument", "x", "y", "cluster-level-1-id"]
     assert clusters["cluster-level-1-id"].to_list() == ["g1", "g1", "g2"]
     assert labels.select(["id", "label"]).to_dict(as_series=False) == {"id": ["g1", "g2"], "label": ["交通", "公園"]}
-    assert config["total_token_usage"] == 45
+    assert config["total_token_usage"] == (30 if use_all_arguments else 45)
 
 
 def test_llm_grouping_uses_legacy_embedding_order_when_arg_ids_are_missing(tmp_path, monkeypatch):
@@ -274,6 +299,29 @@ def test_resolve_predefined_groups_parses_validates_and_defaults_to_none():
         llm_grouping_step._resolve_predefined_groups(
             {"predefined_groups": [{"id": "x", "label": "A"}, {"id": "x", "label": "B"}]}
         )
+
+
+@pytest.mark.parametrize("group_id", ["0", " 0 ", 0])
+def test_predefined_group_id_cannot_be_the_root_id(group_id):
+    """id "0" は root（全体）と衝突し、自分自身を親に持つクラスタになるので拒否する。"""
+    llm_grouping_step = importlib.import_module("analysis_core.steps.llm_grouping")
+    with pytest.raises(ValueError, match="reserved for the root"):
+        llm_grouping_step._resolve_predefined_groups({"predefined_groups": [{"id": group_id, "label": "交通"}]})
+
+
+def test_blank_predefined_group_id_falls_back_to_the_default_id():
+    """空白だけの id は strip で空文字の id にせず、未指定と同じく g{n} にする。"""
+    llm_grouping_step = importlib.import_module("analysis_core.steps.llm_grouping")
+    groups = llm_grouping_step._resolve_predefined_groups(
+        {
+            "predefined_groups": [
+                {"id": "  ", "label": "交通"},
+                {"id": "", "label": "公園"},
+                {"id": None, "label": "防災"},
+            ]
+        }
+    )
+    assert [g.group_id for g in groups] == ["g1", "g2", "g3"]
 
 
 def test_ensure_other_group_appends_and_reuses():
@@ -386,3 +434,52 @@ def test_validate_config_accepts_predefined_groups_options():
         },
     }
     validate_config(config, specs)  # should not raise
+
+
+@pytest.mark.parametrize("n", [2, 3])
+def test_llm_grouping_projection_handles_two_or_three_arguments(tmp_path, n):
+    """2〜3 件では UMAP の fit が落ちるので、グループの割当が済んだ後に失敗させない（実 UMAP で確認）。"""
+    llm_grouping_step = importlib.import_module("analysis_core.steps.llm_grouping")
+
+    output_dir = tmp_path / "outputs" / "demo"
+    output_dir.mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    arg_ids = [f"a{i}" for i in range(n)]
+    with open(output_dir / "embeddings.pkl", "wb") as f:
+        pickle.dump([{"arg-id": arg_id, "embedding": rng.random(16).tolist()} for arg_id in arg_ids], f)
+
+    result = llm_grouping_step._project_embeddings_to_xy(str(tmp_path / "outputs"), "demo", arg_ids)
+    assert result.shape == (n, 2)
+    assert np.isfinite(result).all()
+    # 点が 1 か所に重ならない
+    assert len({tuple(np.round(point, 6)) for point in result}) == n
+
+
+def test_numeric_looking_group_ids_survive_the_csv_round_trip(tmp_path):
+    """ "00" や "01" を型推論で数値にすると "0"（root）や "1" に化けるので、集計は id を文字列のまま読む。"""
+    llm_grouping_step = importlib.import_module("analysis_core.steps.llm_grouping")
+    aggregation = importlib.import_module("analysis_core.steps.hierarchical_aggregation")
+    groups = llm_grouping_step._resolve_predefined_groups(
+        {"predefined_groups": [{"id": "00", "label": "A"}, {"id": "01", "label": "B"}, {"id": "1", "label": "C"}]}
+    )
+    assignments = {"A0": "00", "A1": "01", "A2": "1"}
+
+    labels_path = tmp_path / "hierarchical_merge_labels.csv"
+    llm_grouping_step._write_merge_labels(str(labels_path), groups, assignments)
+    clusters_path = tmp_path / "hierarchical_clusters.csv"
+    pl.DataFrame(
+        {
+            "arg-id": list(assignments),
+            "argument": ["a", "b", "c"],
+            "x": [0.0, 1.0, 2.0],
+            "y": [0.0, 1.0, 2.0],
+            "cluster-level-1-id": list(assignments.values()),
+        }
+    ).write_csv(clusters_path)
+
+    clusters = aggregation.read_clusters(clusters_path)
+    assert clusters["cluster-level-1-id"].to_list() == ["00", "01", "1"]
+    built = aggregation._build_cluster_value(aggregation.read_merge_labels(labels_path), 3)
+    ids = [c["id"] for c in built]
+    assert sorted(ids) == ["0", "00", "01", "1"]
+    assert [c["parent"] for c in built if c["id"] != "0"] == ["0", "0", "0"]

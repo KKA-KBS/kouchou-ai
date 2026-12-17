@@ -1,7 +1,9 @@
+import { forkFeatures } from "@/app/utils/forkFeatures";
 import { AVAILABLE_PROVIDERS, PROVIDER_LABELS, usesServerEmbedding } from "@/app/utils/llmProviders";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Button, Field, HStack, Input, NativeSelect, Textarea, VStack } from "@chakra-ui/react";
 import { type ModelOption, modelLabel } from "../hooks/useModelCatalog";
+import { type LLMGroupingSettings, isValidGroupingSize } from "../types/llmGrouping";
 
 /**
  * AI設定セクションコンポーネント
@@ -12,7 +14,10 @@ export function AISettingsSection({
   workers,
   isPubcomMode,
   enableSourceLink,
+  enableOriginalComments = false,
   analysisMode,
+  llmGrouping,
+  onLLMGroupingChange,
   onAnalysisModeChange,
   analysisModeLocked = false,
   onProviderChange,
@@ -22,6 +27,7 @@ export function AISettingsSection({
   onDecreaseWorkers,
   onPubcomModeChange,
   onEnableSourceLinkChange,
+  onEnableOriginalCommentsChange,
   getModelDescription,
   getProviderDescription,
   getCurrentModels,
@@ -35,6 +41,7 @@ export function AISettingsSection({
   localLLMAddress,
   setLocalLLMAddress,
   promptSettings,
+  promptLoader,
   isEmbeddedAtLocal,
   onEmbeddedAtLocalChange,
   fetchLocalLLMModels,
@@ -46,7 +53,11 @@ export function AISettingsSection({
   workers: number;
   isPubcomMode: boolean;
   enableSourceLink: boolean;
+  /** 元コメント本文を公開レポートに含めるか（入力データの引用・再頒布が許されている場合だけ ON にする） */
+  enableOriginalComments?: boolean;
   analysisMode: string;
+  llmGrouping: LLMGroupingSettings;
+  onLLMGroupingChange: (settings: LLMGroupingSettings) => void;
   onAnalysisModeChange: (e: React.ChangeEvent<HTMLSelectElement>) => void;
   /** true のとき分析方式を変更不可にする（再利用時は元レポートの方式を引き継ぐため） */
   analysisModeLocked?: boolean;
@@ -57,6 +68,7 @@ export function AISettingsSection({
   onDecreaseWorkers: () => void;
   onPubcomModeChange: (checked: boolean | "indeterminate") => void;
   onEnableSourceLinkChange: (checked: boolean | "indeterminate") => void;
+  onEnableOriginalCommentsChange?: (checked: boolean | "indeterminate") => void;
   getModelDescription: () => string;
   getProviderDescription: () => string;
   getCurrentModels: () => ModelOption[];
@@ -70,6 +82,8 @@ export function AISettingsSection({
   localLLMAddress?: string;
   setLocalLLMAddress?: (value: string) => void;
   fetchLocalLLMModels?: () => Promise<boolean>;
+  /** プロンプト欄の上に置く、既存のレポートからプロンプトを読み込む UI（新規作成画面のみ） */
+  promptLoader?: React.ReactNode;
   promptSettings: {
     extraction: string;
     initialLabelling: string;
@@ -129,6 +143,46 @@ export function AISettingsSection({
             : "埋め込みベクトルの階層クラスタリングでグループ化します（既定）。"}
         </Field.HelperText>
       </Field.Root>
+
+      {analysisMode === "llm_grouping" && (
+        <VStack w="full" align="stretch" gap={4}>
+          <Field.Root>
+            <Checkbox
+              checked={llmGrouping.use_all_arguments}
+              onCheckedChange={({ checked }) =>
+                onLLMGroupingChange({ ...llmGrouping, use_all_arguments: checked === true })
+              }
+            >
+              全件を一度に読む（Long Context）
+            </Checkbox>
+            <Field.HelperText>
+              分類枠の発見と意見の割り当てで、それぞれ抽出済みの意見を全件まとめて送ります。
+              モデルの入力・出力上限に収まらない場合は、件数を指定して実行してください。
+            </Field.HelperText>
+          </Field.Root>
+          {!llmGrouping.use_all_arguments &&
+            (
+              [
+                ["discovery_sample_size", "分類枠を作るサンプル数", "抽出した意見から最大何件を使うかを指定します。"],
+                ["assignment_batch_size", "割り当て1回あたりの件数", "全件をこの件数ずつに分けて割り当てます。"],
+              ] as const
+            ).map(([key, label, help]) => (
+              <Field.Root key={key} invalid={!isValidGroupingSize(llmGrouping[key])}>
+                <Field.Label>{label}</Field.Label>
+                <Input
+                  type="number"
+                  min={1}
+                  step={1}
+                  width="36"
+                  value={Number.isNaN(llmGrouping[key]) ? "" : llmGrouping[key]}
+                  onChange={(event) => onLLMGroupingChange({ ...llmGrouping, [key]: event.target.valueAsNumber })}
+                />
+                <Field.HelperText>{help}</Field.HelperText>
+                <Field.ErrorText>1以上の整数を入力してください。</Field.ErrorText>
+              </Field.Root>
+            ))}
+        </VStack>
+      )}
 
       <Field.Root>
         <Field.Label>AIプロバイダー</Field.Label>
@@ -284,6 +338,28 @@ export function AISettingsSection({
           ONにした場合は、CSVのurlカラムの情報を使って、レポートの散布図上でデータ点をクリックすると元のソースにアクセスできます。
         </Field.HelperText>
       </Field.Root>
+
+      {forkFeatures.originalComments && (
+        <Field.Root>
+          <Checkbox
+            checked={enableOriginalComments}
+            onCheckedChange={(details) => {
+              const { checked } = details;
+              if (checked === "indeterminate") return;
+              onEnableOriginalCommentsChange?.(checked);
+            }}
+          >
+            元コメントの本文を公開レポートに含める
+          </Checkbox>
+          <Field.HelperText>
+            ONにした場合は、意見の元になったコメントの本文がレポートのデータに含まれ、散布図や階層リストから確認できます。
+            コメント本文はレポートを見られる人全員に公開されるので、入力データの引用・再頒布が許されている場合だけONにしてください。
+            非公開にした属性値を持つコメントは含まれません。
+          </Field.HelperText>
+        </Field.Root>
+      )}
+
+      {promptLoader}
 
       <Field.Root>
         <Field.Label>抽出プロンプト</Field.Label>

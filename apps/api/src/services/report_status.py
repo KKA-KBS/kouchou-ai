@@ -5,12 +5,14 @@ import threading
 from datetime import UTC, datetime
 
 import requests
+from pydantic import ValidationError
 
 from src.config import settings
 from src.schemas.admin_report import ReportInput
 from src.schemas.report import AnalysisData, Report, ReportStatus, ReportVisibility
 from src.schemas.report_config import ReportConfigUpdate
 from src.services.llm_pricing import LLMPricing
+from src.services.report_sync import ReportSyncService
 from src.tenant import current_tenant
 
 # ロガーの設定
@@ -19,6 +21,10 @@ logger = logging.getLogger("uvicorn")
 STATE_FILE = settings.DATA_DIR / "report_status.json"
 _lock = threading.RLock()
 _report_status = {}
+
+
+class StatusStorageSyncError(Exception):
+    """report_status.json のストレージへの同期に失敗したことを表す例外"""
 
 
 def _status_key(slug: str) -> str:
@@ -84,8 +90,14 @@ def _visible(report: dict) -> bool:
 def convert_old_format_status(status: dict) -> dict:
     """旧形式のレポートのステータスを新形式に変換する
     旧形式では公開/非公開をis_publicで管理していたが、新形式ではvisibilityで管理している
+
+    v1.0.x のエントリ（と、v2.0.x で公開設定を一度も切り替えていないエントリ）は
+    visibility も is_public も持たない。visibility は必須項目なので、補わないと一覧の
+    読み込み全体が失敗する。公開範囲が記録されていないので、非公開として扱う。
     """
     for slug, report_status in status.items():
+        if not isinstance(report_status, dict):
+            continue
         if "slug" not in report_status:
             report_status["slug"] = slug
 
@@ -95,6 +107,8 @@ def convert_old_format_status(status: dict) -> dict:
             )
             report_status.pop("is_public")
             status[slug] = report_status
+        elif "visibility" not in report_status:
+            report_status["visibility"] = ReportVisibility.PRIVATE.value
     return status
 
 
@@ -123,11 +137,17 @@ def load_status_as_reports(include_deleted: bool = False) -> list[Report]:
         except json.JSONDecodeError:
             _report_status = {}
 
-        reports = [
-            Report(**{key: value for key, value in report.items() if key != "tenant_id"})
-            for report in _report_status.values()
-            if _visible(report)
-        ]
+        # 1 件の不正なエントリで一覧全体（と公開ページ・起動時の復旧）を失敗させないよう、
+        # 検証に通らないエントリは警告して飛ばす。保存時に消えないよう、生データは書き換えない。
+        # 今のテナントの記録だけを返す（tenant_id は Report の項目ではないので外す）。
+        reports = []
+        for key, report in _report_status.items():
+            if not isinstance(report, dict) or not _visible(report):
+                continue
+            try:
+                reports.append(Report(**{k: v for k, v in report.items() if k != "tenant_id"}))
+            except (ValidationError, TypeError) as e:
+                logger.warning(f"Skipping invalid report status entry {key!r}: {e}")
 
         if not include_deleted:
             reports = [report for report in reports if report.status != ReportStatus.DELETED]
@@ -157,11 +177,31 @@ def save_status() -> None:
         # 削除・公開範囲・タイトルの変更も、タスクの入れ替えで消えないよう毎回ストレージに上げる。
         # 古い内容で新しい内容を上書きしないよう、ロックの中で上げる。
         try:
-            from src.services.report_sync import ReportSyncService
+            from src.services import report_sync
 
-            ReportSyncService().sync_status_file_to_storage(STATE_FILE)
+            report_sync.ReportSyncService().sync_status_file_to_storage(STATE_FILE)
         except Exception as e:
             logger.error(f"Failed to sync report status to storage: {e}")
+
+
+def sync_status_to_storage() -> None:
+    """report_status.json をストレージ（Azure Blob 等）へ同期する
+
+    ローカルが一時的なファイルシステムの運用では、起動時にストレージ上の
+    report_status.json が正として復元される。公開範囲の変更や削除をここで
+    同期しないと、再起動で元の状態（公開・未削除）に戻ってしまう。
+    _lock 内で呼ぶことで、並行する更新より古い内容が後から上書きアップロードされないようにする。
+
+    Raises:
+        StatusStorageSyncError: アップロードに失敗した場合
+    """
+    with _lock:
+        try:
+            synced = ReportSyncService().sync_status_file_to_storage()
+        except Exception as e:
+            raise StatusStorageSyncError(f"Failed to sync report status to storage: {e}") from e
+        if not synced:
+            raise StatusStorageSyncError("Failed to sync report status to storage")
 
 
 def add_new_report_to_status(report_input: ReportInput) -> None:
@@ -284,9 +324,44 @@ def set_status(slug: str, status: str) -> None:
         save_status()
 
 
+def set_status_unless_deleted(slug: str, status: str) -> bool:
+    """削除済み (deleted) でなければ status を書き換え、書き換えたかを返す
+
+    analysis-core の終了を監視する側（生成・再集計の完了時）が使う。実行中に管理画面から
+    削除されたレポートを完了時に ready / error へ上書きすると、削除前の公開状態のまま
+    一覧に復活するため、確認と書き換えを同じロック内で行い、deleted は保つ。
+    """
+    with _lock:
+        key = _stored_key(slug)
+        if key is None:
+            raise ValueError(f"slug {slug} not found in report status")
+        if _report_status[key].get("status") == ReportStatus.DELETED.value:
+            logger.info(f"Skip status update to {status} for {slug}: report is deleted")
+            return False
+        _report_status[key]["status"] = status
+        save_status()
+        return True
+
+
 def get_status(slug: str) -> str:
     with _lock:
         return _report_status.get(_status_key(slug), {}).get("status", "undefined")
+
+
+def add_report_warning(slug: str, code: str) -> None:
+    """レポートの status に警告コードを追記する（同じコードは重ねない）
+
+    レポートは作成できたが、結果が利用者の想定と違いうること（例: 複製元の入力を作り直した）を残す。
+    """
+    with _lock:
+        key = _stored_key(slug)
+        if key is None:
+            logger.warning(f"slug {slug} not found in report status when adding warning {code}")
+            return
+        warnings = _report_status[key].setdefault("warnings", [])
+        if code not in warnings:
+            warnings.append(code)
+        save_status()
 
 
 def invalidate_report_cache(slug: str) -> None:
@@ -315,6 +390,32 @@ def invalidate_report_cache(slug: str) -> None:
         logger.error(f"Failed to call revalidate API for {slug}: {e}")
 
 
+def _sync_status_and_invalidate(slug: str) -> None:
+    """status の変更をストレージへ同期し、public-viewer のキャッシュを破棄する
+
+    同期に失敗しても（StatusStorageSyncError を投げても）ローカルの変更は有効なので、
+    キャッシュは必ず破棄する。
+    """
+    try:
+        sync_status_to_storage()
+    finally:
+        invalidate_report_cache(slug)
+
+
+def mark_report_deleted(slug: str) -> None:
+    """レポートを削除済みにし、ストレージへ同期して public-viewer のキャッシュを破棄する
+
+    ストレージへ同期しないと、再起動時の復元で削除が取り消される。キャッシュを破棄しないと、
+    公開中だったレポートのページが削除後も ISR のキャッシュから配信され続ける。
+
+    Raises:
+        ValueError: 指定されたスラッグのレポートが存在しない場合
+        StatusStorageSyncError: ストレージへの同期に失敗した場合
+    """
+    set_status(slug, ReportStatus.DELETED.value)
+    _sync_status_and_invalidate(slug)
+
+
 def update_report_visibility_state(slug: str, new_visibility: ReportVisibility) -> str:
     with _lock:
         key = _stored_key(slug)
@@ -325,7 +426,8 @@ def update_report_visibility_state(slug: str, new_visibility: ReportVisibility) 
 
         save_status()
         visibility = _report_status[key]["visibility"]
-    invalidate_report_cache(slug)
+    # revalidate の HTTP 呼び出しで status のロックを塞がないよう、ロックの外で行う
+    _sync_status_and_invalidate(slug)
     return visibility
 
 
@@ -416,10 +518,9 @@ def update_report_config(slug: str, updated_config: ReportConfigUpdate) -> dict:
             _report_status[key]["description"] = updated_config.intro
 
         save_status()
-        updated = dict(_report_status[key])
-
-    invalidate_report_cache(slug)
-    return updated
+        updated_report = dict(_report_status[key])
+    _sync_status_and_invalidate(slug)
+    return updated_report
 
 
 def add_analysis_data(report: Report) -> Report:
